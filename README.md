@@ -164,8 +164,8 @@ vision service, which drops frames whose timestamps do not increase.
 
 ### TF, odometry and joint states
 
-One thread (`tf-publisher`) does two jobs. Per depth frame (30 Hz) it looks up the head and
-camera transforms and the joint states at the frame's time. On its own 20 Hz timer it reads Pose2D
+One thread (`tf-publisher`) does two jobs. Per depth frame (30 Hz) it looks up the neck
+transform and the joint states at the frame's time. On its own 20 Hz timer it reads Pose2D
 and the base IMU, which the Segway services update at 20 Hz (50 ms apart, each at its own phase;
 the SDK only returns the latest snapshot). So the odometry and the tilt keep coming when the depth
 stream stalls or is disabled; before, they were read per depth frame and stopped with it. Each SDK
@@ -173,11 +173,22 @@ sample is published once, decided by its raw timestamp (`SampleGate.kt`):
 
 | Topic / transform | Rate | Stamp | Driven by |
 |---|---|---|---|
-| `/tf` `base_link -> neck_center_body_yaw_frame`, the camera frames and their optical frames | 30 Hz | depth frame | depth frame |
+| `/tf` `base_link -> neck_center_body_yaw_frame` | 30 Hz | depth frame | depth frame |
 | `/tf` `loomo_odom -> base_odom` (only with `tf.odom=true`), `/loomo/odom` | 20 Hz | Pose2D sample | 20 Hz timer |
-| `/tf` `base_odom -> base_link`, ultrasonic and IR mounts | 20 Hz | base IMU sample | 20 Hz timer |
+| `/tf` `base_odom -> base_link` | 20 Hz | base IMU sample | 20 Hz timer |
+| `/tf_static` the fixed mounts (below) | once, latched | first base IMU sample or camera lookup | first sample |
 | `/loomo/joint_states` (`neck_yaw_joint`, `head_pitch_joint`) | 30 Hz | depth frame | depth frame |
 | `/loomo/head/world_imu`, `/loomo/head/joint_roll` (only with `head.imu=true`; off by default, see Head attitude) | 20 Hz | head sample | 20 Hz timer |
+
+The fixed mounts go on `/tf_static` with tf2's static broadcaster QoS (reliable, transient local,
+keep-last 1), every mount in the one message, so a reader that joins later still gets them
+(`StaticTfSet.kt`): `base_link -> loomo_ultrasonic`, `loomo_ir_left` and `loomo_ir_right`
+(constants in `TfPublisherConstants.kt`), `neck_center_body_yaw_frame -> loomo_realsense_depth`,
+`loomo_realsense_color` and `loomo_fisheye` (from the SDK) and each camera's `_optical` frame
+(constant). They used to go on `/tf` with every sample, 6 transforms at 30 Hz and 3 at 20 Hz,
+although every one of them was bit-identical in every message over a 748 s drive in which the
+head panned and tilted. The camera lookups still run per depth frame; if one ever moves, the app
+logs it, republishes `/tf_static` and counts it in the stats line (`tf_static ... changes=`).
 
 `base_odom -> base_link` is the base's pitch and roll. Segway's locomotion service converts the
 base controller's angles, counted in 0.01 degree, with `raw * PI / 32767`. BASE_IMU therefore
