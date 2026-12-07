@@ -21,14 +21,21 @@ import java.util.concurrent.atomic.AtomicLong
  * The subscription only queues the chunk. A writer thread feeds an AudioTrack (MODE_STREAM,
  * STREAM_MUSIC, so Android mixes it with the SDK's text to speech):
  *  - the queue holds [QUEUE_MS] of audio; on overflow the oldest is dropped and counted;
- *  - playback starts once [PREBUFFER_MS] are queued (or the first chunk has waited that long);
- *  - [IDLE_MS] after the written audio ran out, the track is paused and flushed.
- * See [PlaybackGate] for the underrun count.
+ *  - silence counts as no data: a chunk whose samples are all within the silence threshold of
+ *    zero (BridgeConfig `audio.speaker.silence_threshold`, default 0, see [SilenceDetector]).
+ *    audio_capture on an ALSA loopback publishes zeros all the time while nothing plays;
+ *  - while paused, silent chunks are dropped, not queued. Playback starts once [PREBUFFER_MS]
+ *    of audio from the first non-silent chunk on are held (or that chunk has waited that long);
+ *  - after [IDLE_MS] without data (once the written audio ran out) or [IDLE_MS] of silence, the
+ *    track is paused and flushed.
+ * Nothing assumes a chunk size (audio_capture's are ~10 ms). See [PlaybackGate].
  *
  * Both topics are inputs of the app: they make the robot emit sound, and only the user or a node
  * acting for the user publishes them.
  */
-class SpeakerStream(node: RosNode) {
+class SpeakerStream(node: RosNode, silenceThreshold: Int = 0) {
+
+    private val mSilence = SilenceDetector(silenceThreshold)
 
     /** Everything that depends on the format; replaced as a whole when the format changes. */
     private class Stream(val format: PcmFormat) {
@@ -47,6 +54,8 @@ class SpeakerStream(node: RosNode) {
     private val mDropped = AtomicLong()
     private val mRefusedChunks = AtomicLong()
     private val mUnderruns = AtomicLong()
+    private val mSilentSkipped = AtomicLong()
+    private val mSilenceStops = AtomicLong()
 
     // Read by the diagnostics thread only.
     private val mUnderrunWindow = WindowCounter(AudioStatus.WINDOW_S * NS_PER_S)
@@ -68,7 +77,8 @@ class SpeakerStream(node: RosNode) {
             reliableKeepLast(AUDIO_HISTORY)
         )
         Log.i(TAG, "speaker on $TOPIC_AUDIO, format from $TOPIC_INFO (default ${PcmFormat.DEFAULT}), " +
-            "queue $QUEUE_MS ms, prebuffer $PREBUFFER_MS ms, idle after $IDLE_MS ms")
+            "queue $QUEUE_MS ms, prebuffer $PREBUFFER_MS ms, pause after $IDLE_MS ms of no data or silence " +
+            "(silence threshold ${mSilence.threshold})")
     }
 
     private fun onInfo(msg: audio_common_msgs.msg.AudioInfo) {
@@ -106,7 +116,12 @@ class SpeakerStream(node: RosNode) {
             mRefusedChunks.incrementAndGet()
             return
         }
-        val dropped = mStream.queue.offer(data)
+        val s = mStream
+        if (s.gate.dropAtProducer(mSilence.isSilent(data))) {
+            mSilentSkipped.incrementAndGet()
+            return
+        }
+        val dropped = s.queue.offer(data)
         if (dropped > 0) {
             val total = mDropped.addAndGet(dropped.toLong())
             // The first drop of an episode is worth a line; the diagnostics count the rest.
@@ -119,6 +134,9 @@ class SpeakerStream(node: RosNode) {
     private fun writerLoop() {
         var current: Stream? = null
         var track: AudioTrack? = null
+        // While paused: the chunks held for the prebuffer, from the first non-silent one on.
+        val held = ArrayList<ByteArray>()
+        var heldBytes = 0
         try {
             while (mRunning) {
                 val s = mStream
@@ -126,16 +144,26 @@ class SpeakerStream(node: RosNode) {
                     track?.let { releaseTrack(it) }
                     track = null
                     current = s
+                    held.clear()
+                    heldBytes = 0
                 }
                 if (s.gate.state == PlaybackGate.State.IDLE) {
-                    if (!s.queue.awaitData(POLL_MS)) continue
-                    if (!s.gate.shouldStart(s.queue.queuedBytes(), System.nanoTime())) {
-                        Thread.sleep(PREBUFFER_POLL_MS)
-                        continue
+                    val chunk = s.queue.poll(if (heldBytes > 0) PREBUFFER_POLL_MS else POLL_MS)
+                    if (chunk != null) {
+                        if (s.gate.keepWhileIdle(mSilence.isSilent(chunk), heldBytes, System.nanoTime())) {
+                            held.add(chunk)
+                            heldBytes += chunk.size
+                        } else {
+                            mSilentSkipped.incrementAndGet()
+                        }
                     }
+                    if (!s.gate.shouldStart(heldBytes, System.nanoTime())) continue
                     val t = track ?: createTrack(s.format)
                     if (t == null) {
                         // Logged; drop what waits and try again later rather than spin.
+                        held.clear()
+                        heldBytes = 0
+                        s.gate.onStopped()
                         s.queue.clear()
                         Thread.sleep(TRACK_RETRY_MS)
                         continue
@@ -143,24 +171,22 @@ class SpeakerStream(node: RosNode) {
                     track = t
                     t.play()
                     s.gate.onStarted(System.nanoTime())
+                    for (c in held) write(s, t, c)
+                    held.clear()
+                    heldBytes = 0
+                    continue
                 }
                 val t = track ?: continue
                 val chunk = s.queue.poll(POLL_MS)
-                if (chunk == null) {
-                    if (s.gate.shouldStop(System.nanoTime())) {
-                        t.pause()
-                        t.flush()
-                        s.gate.onStopped()
-                        s.aligner.reset()
-                    }
-                    continue
+                if (chunk != null) write(s, t, chunk)
+                if (s.gate.shouldStop(System.nanoTime())) {
+                    t.pause()
+                    t.flush()
+                    val before = s.gate.silenceStops
+                    s.gate.onStopped()
+                    if (s.gate.silenceStops > before) mSilenceStops.incrementAndGet()
+                    s.aligner.reset()
                 }
-                val aligned = s.aligner.align(chunk) ?: continue
-                if (s.gate.onWritten(s.format.durationNs(aligned.size), System.nanoTime())) {
-                    val n = mUnderruns.incrementAndGet()
-                    if (n == 1L || n % 100 == 0L) Log.w(TAG, "speaker underrun: the queue ran dry while playing ($n so far)")
-                }
-                writeFully(t, aligned)
             }
         } catch (e: InterruptedException) {
             // stop()
@@ -170,6 +196,17 @@ class SpeakerStream(node: RosNode) {
         } finally {
             track?.let { releaseTrack(it) }
         }
+    }
+
+    /** Writer thread, PLAYING: one chunk to the track, accounted in the gate. */
+    private fun write(s: Stream, t: AudioTrack, chunk: ByteArray) {
+        val aligned = s.aligner.align(chunk) ?: return
+        val silent = mSilence.isSilent(aligned)
+        if (s.gate.onWritten(s.format.durationNs(aligned.size), System.nanoTime(), silent)) {
+            val n = mUnderruns.incrementAndGet()
+            if (n == 1L || n % 100 == 0L) Log.w(TAG, "speaker underrun: the queue ran dry while playing ($n so far)")
+        }
+        writeFully(t, aligned)
     }
 
     private fun writeFully(t: AudioTrack, data: ByteArray) {
@@ -273,7 +310,7 @@ class SpeakerStream(node: RosNode) {
         val s = mStream
         return "audio speaker state=${s.gate.state} format=${s.format}${if (mFormatFromInfo) "" else " (default)"} " +
             "queue=${s.queue.queuedBytes()} B chunks=${mChunks.get()} dropped=${mDropped.get()} " +
-            "underruns=${mUnderruns.get()} refused=${mRefusedChunks.get()}${mRefused?.let { " ($it)" } ?: ""}"
+            "underruns=${mUnderruns.get()} silent_skipped=${mSilentSkipped.get()} silence_stops=${mSilenceStops.get()} refused=${mRefusedChunks.get()}${mRefused?.let { " ($it)" } ?: ""}"
     }
 
     companion object {
@@ -286,8 +323,17 @@ class SpeakerStream(node: RosNode) {
         /** The AudioTrack's own buffer, at least the platform minimum. */
         const val TRACK_BUFFER_MS = 100
         const val MAX_CHANNELS = 2
-        /** 50 chunks: 1.6 s of audio_capture's 32 ms chunks, so a burst is not lost in DDS. */
+        /**
+         * Chunks DDS keeps: 50 is 0.5 s of audio_capture's ~10 ms chunks (more for larger ones),
+         * as much as the queue holds, so a burst is not lost before it reaches the queue.
+         */
         const val AUDIO_HISTORY = 50
+        /**
+         * audio_capture offers audio_info reliable, transient local, depth 1, and repeats it every
+         * 5 s. The subscription stays volatile, which matches any publisher's durability (a
+         * transient-local subscription would not match a volatile publisher); the format then
+         * arrives within 5 s, and until then the default is used.
+         */
         const val INFO_HISTORY = 5
         private const val POLL_MS = 20L
         private const val PREBUFFER_POLL_MS = 5L

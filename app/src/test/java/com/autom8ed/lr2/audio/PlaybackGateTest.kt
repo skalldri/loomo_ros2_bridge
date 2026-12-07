@@ -14,27 +14,26 @@ class PlaybackGateTest {
     private val gate = PlaybackGate(prebufferBytes = 3200)
     private val chunkNs = 32 * MS
 
+    /** Holds a chunk while IDLE as the writer does; returns the bytes held after it. */
+    private fun hold(held: Int, size: Int, silent: Boolean, nowNs: Long): Int =
+        if (gate.keepWhileIdle(silent, held, nowNs)) held + size else held
+
     @Test
-    fun startsOnceThePrebufferIsQueued() {
+    fun startsOnceThePrebufferIsHeld() {
         assertFalse(gate.shouldStart(0, 0))
-        assertFalse(gate.shouldStart(1024, 0))
-        assertFalse(gate.shouldStart(2048, 32 * MS))
-        assertTrue(gate.shouldStart(3200, 64 * MS))
+        var held = hold(0, 1024, false, 0)
+        assertFalse(gate.shouldStart(held, 0))
+        held = hold(held, 1024, false, 32 * MS)
+        assertFalse(gate.shouldStart(held, 32 * MS))
+        held = hold(held, 1152, false, 64 * MS)
+        assertTrue(gate.shouldStart(held, 64 * MS))
     }
 
     @Test
     fun aShortSoundStartsAfterThePrebufferTime() {
-        assertFalse(gate.shouldStart(1024, 1000 * MS))
-        assertFalse(gate.shouldStart(1024, 1099 * MS))
-        assertTrue(gate.shouldStart(1024, 1100 * MS))
-    }
-
-    @Test
-    fun theWaitRestartsWhenTheQueueEmpties() {
-        assertFalse(gate.shouldStart(1024, 0))
-        assertFalse(gate.shouldStart(0, 50 * MS))
-        assertFalse(gate.shouldStart(1024, 120 * MS))
-        assertTrue(gate.shouldStart(1024, 220 * MS))
+        val held = hold(0, 1024, false, 1000 * MS)
+        assertFalse(gate.shouldStart(held, 1099 * MS))
+        assertTrue(gate.shouldStart(held, 1100 * MS))
     }
 
     @Test
@@ -93,5 +92,118 @@ class PlaybackGateTest {
         assertEquals(128 * MS, gate.aheadNs(0))
         assertEquals(28 * MS, gate.aheadNs(100 * MS))
         assertEquals(0L, gate.aheadNs(200 * MS))
+    }
+}
+
+class PlaybackGateSilenceTest {
+
+    // audio_capture on the loopback: 10 ms chunks (320 bytes at 16 kHz mono), ~100 Hz, zeros
+    // while nothing plays.
+    private val gate = PlaybackGate(prebufferBytes = PcmFormat.DEFAULT.bytesFor(100))
+    private val chunk = 320
+    private val chunkNs = 10 * MS
+
+    /** One 10 ms chunk at tick [i] through the writer's logic; returns the bytes held after it. */
+    private fun feedIdle(held: Int, silent: Boolean, i: Int): Int =
+        if (gate.keepWhileIdle(silent, held, i * chunkNs)) held + chunk else held
+
+    @Test
+    fun silenceWhilePausedIsDroppedAndNeverStarts() {
+        var held = 0
+        for (i in 0 until 1000) {
+            assertTrue(gate.dropAtProducer(true))
+            held = feedIdle(held, true, i)
+            assertFalse(gate.shouldStart(held, i * chunkNs))
+        }
+        assertEquals(0, held)
+        assertEquals(PlaybackGate.State.IDLE, gate.state)
+        assertFalse(gate.dropAtProducer(false))
+    }
+
+    @Test
+    fun theFirstSoundStartsAfterTenChunksOfPrebuffer() {
+        var held = 0
+        var started = -1
+        for (i in 0 until 20) {
+            held = feedIdle(held, false, i)
+            if (gate.shouldStart(held, i * chunkNs)) { started = i; break }
+        }
+        // 3200 bytes = ten 320-byte chunks: started on the tenth (index 9).
+        assertEquals(9, started)
+        assertEquals(3200, held)
+    }
+
+    @Test
+    fun silenceAfterSoundIsHeldAsPartOfIt() {
+        var held = feedIdle(0, false, 0)
+        // Once sound is held, the producer queues silence too, and the writer keeps it.
+        assertFalse(gate.dropAtProducer(true))
+        held = feedIdle(held, true, 1)
+        assertEquals(640, held)
+    }
+
+    @Test
+    fun pausesAfter300MsOfSilenceWhileDataFlows() {
+        gate.onStarted(0)
+        var t = 0L
+        repeat(50) { gate.onWritten(chunkNs, t, silent = false); t += chunkNs }
+        // Zeros keep coming at the real-time rate: no gap, so only the silence can stop it.
+        var stoppedAfter = -1
+        for (i in 1..100) {
+            gate.onWritten(chunkNs, t, silent = true)
+            t += chunkNs
+            if (gate.shouldStop(t)) { stoppedAfter = i; break }
+        }
+        assertEquals(30, stoppedAfter)
+        gate.onStopped()
+        assertEquals(PlaybackGate.State.IDLE, gate.state)
+        assertEquals(1L, gate.silenceStops)
+        assertEquals(0L, gate.underruns)
+        // Paused: the zeros that follow are dropped at the producer.
+        assertTrue(gate.dropAtProducer(true))
+    }
+
+    @Test
+    fun aShortPauseInsideSoundDoesNotStop() {
+        gate.onStarted(0)
+        var t = 0L
+        for (i in 0 until 200) {
+            // 290 ms of silence every 500 ms: never 300 ms in a row.
+            val silent = i % 50 >= 21
+            gate.onWritten(chunkNs, t, silent)
+            t += chunkNs
+            assertFalse("tick $i", gate.shouldStop(t))
+        }
+    }
+
+    @Test
+    fun soundAfterAPauseResumesWithThePrebuffer() {
+        gate.onStarted(0)
+        gate.onWritten(chunkNs, 0, silent = false)
+        var t = chunkNs
+        repeat(30) { gate.onWritten(chunkNs, t, silent = true); t += chunkNs }
+        assertTrue(gate.shouldStop(t))
+        gate.onStopped()
+        var held = 0
+        held = feedIdle(held, true, 100)
+        assertEquals(0, held)
+        var started = -1
+        for (i in 101..120) {
+            held = feedIdle(held, false, i)
+            if (gate.shouldStart(held, i * chunkNs)) { started = i; break }
+        }
+        assertEquals(110, started)
+        gate.onStarted(started * chunkNs)
+        assertEquals(2L, gate.starts)
+    }
+
+    @Test
+    fun noDataStillStops() {
+        gate.onStarted(0)
+        gate.onWritten(chunkNs, 0, silent = false)
+        assertFalse(gate.shouldStop(chunkNs + 299 * MS))
+        assertTrue(gate.shouldStop(chunkNs + 300 * MS))
+        gate.onStopped()
+        assertEquals(0L, gate.silenceStops)
     }
 }

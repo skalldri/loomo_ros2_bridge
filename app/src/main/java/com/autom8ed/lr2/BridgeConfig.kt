@@ -56,6 +56,9 @@ import java.util.Properties
  *    see TiltOffset.
  *  - `audio.speaker.enabled`: play /loomo/speaker/audio on the speaker (default true); see
  *    audio.SpeakerStream.
+ *  - `audio.speaker.silence_threshold`: a speaker chunk whose samples are all within this of
+ *    zero is silence, which pauses the speaker like no data (default 0: only exact zeros;
+ *    0..32767); see audio.SilenceDetector.
  *  - `audio.tts.enabled`: say /loomo/speaker/say with Segway's text to speech (default true); see
  *    audio.SdkTts.
  *  - `audio.mic.enabled`: publish the microphone and the wake word's direction (default true);
@@ -94,6 +97,7 @@ class BridgeConfig private constructor(private val values: Map<String, String>, 
     )
 
     val audioSpeaker = bool("audio.speaker.enabled", true)
+    val speakerSilenceThreshold = int("audio.speaker.silence_threshold", 0, min = 0, max = 32767)
     val audioTts = bool("audio.tts.enabled", true)
     val audioMic = bool("audio.mic.enabled", true)
     val micSampleRate = int("audio.mic.sample_rate", 16000, min = 8000, max = 48000)
@@ -156,7 +160,7 @@ class BridgeConfig private constructor(private val values: Map<String, String>, 
         Log.i(TAG, "queue.depth=$queueDepth stats.tagFrameNum=$tagFrameNum stats.periodS=$statsPeriodS dds.priority=$ddsPriority clock.sync=$clockSync clock.server=$clockServer")
         Log.i(TAG, "odom.twist=${if (odomTwistPoseDiff) "pose_diff" else "sdk"} odom.twist_window_s=$odomTwistWindowS tf.odom=$tfOdom head.imu=$headImu")
         Log.i(TAG, "$tiltOffset")
-        Log.i(TAG, "audio.speaker.enabled=$audioSpeaker audio.tts.enabled=$audioTts audio.mic.enabled=$audioMic " +
+        Log.i(TAG, "audio.speaker.enabled=$audioSpeaker audio.speaker.silence_threshold=$speakerSilenceThreshold audio.tts.enabled=$audioTts audio.mic.enabled=$audioMic " +
             "audio.mic.sample_rate=$micSampleRate audio.mic.channels=$micChannels " +
             "audio.mic.wake_angle_sign=$wakeAngleSign audio.mic.wake_angle_offset_deg=$wakeAngleOffsetDeg")
         for (k in values.keys.sorted()) {
@@ -174,7 +178,7 @@ class BridgeConfig private constructor(private val values: Map<String, String>, 
             "queue.depth", "stats.tagFrameNum", "stats.periodS", "dds.priority",
             "clock.sync", "clock.server", "odom.twist", "odom.twist_window_s", "tf.odom", "head.imu",
             "tilt.roll_offset_deg", "tilt.pitch_offset_deg",
-            "audio.speaker.enabled", "audio.tts.enabled", "audio.mic.enabled",
+            "audio.speaker.enabled", "audio.speaker.silence_threshold", "audio.tts.enabled", "audio.mic.enabled",
             "audio.mic.sample_rate", "audio.mic.channels",
             "audio.mic.wake_angle_sign", "audio.mic.wake_angle_offset_deg"
         )

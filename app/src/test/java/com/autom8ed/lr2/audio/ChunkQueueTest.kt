@@ -100,4 +100,14 @@ class ChunkQueueTest {
         assertTrue(System.nanoTime() - t0 >= 25_000_000L)
         assertTrue(!q.awaitData(10))
     }
+
+    @Test
+    fun holdsFiftyTenMsChunks() {
+        // audio_capture's ~10 ms chunks at 16 kHz mono: 320 bytes. 500 ms is 50 of them.
+        val q = ChunkQueue(PcmFormat.DEFAULT.bytesFor(500), PcmFormat.DEFAULT.frameBytes)
+        repeat(50) { assertEquals(0, q.offer(chunk(320, it))) }
+        assertEquals(16000, q.queuedBytes())
+        assertEquals(1, q.offer(chunk(320, 50)))
+        assertEquals(1.toByte(), q.poll(0)!![0])
+    }
 }

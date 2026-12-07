@@ -330,7 +330,7 @@ class MainActivity : ComponentActivity() {
         // An audio failure must not take the app down with it (and the drive gate with it).
         try {
             if (config.audioSpeaker) {
-                SpeakerStream(mNode).also { s ->
+                SpeakerStream(mNode, config.speakerSilenceThreshold).also { s ->
                     mSpeakerStream = s
                     mDiagnostics.addSource { s.statuses() }
                     mStatsReporter.registerExtra { s.statsLine() }

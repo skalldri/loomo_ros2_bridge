@@ -311,7 +311,7 @@ The old `/loomo/bark` topic is gone.
 | `/loomo/speaker/say` | `std_msgs/String` | to the app | Said with Segway's TTS (`Speaker.speak`); an empty string stops the speech |
 | `/loomo/mic/audio` | `audio_common_msgs/AudioData` | from the app | Segway's beamformed microphone stream, 512 samples per chunk (32 ms at 16 kHz) |
 | `/loomo/mic/audio_stamped` | `audio_common_msgs/AudioDataStamped` | from the app | The same chunks, `frame_id` `loomo_mic`, stamped with the capture time of the first sample on the Jetson's clock |
-| `/loomo/mic/audio_info` | `audio_common_msgs/AudioInfo` | from the app | `wave`, `S16LE`, the configured rate and channels, every 5 s as `audio_capture` does |
+| `/loomo/mic/audio_info` | `audio_common_msgs/AudioInfo` | from the app | `wave`, `S16LE`, the configured rate and channels, every 5 s and transient local (depth 1) as `audio_capture` does |
 | `/loomo/mic/wakeup_direction` | `geometry_msgs/Vector3Stamped` | from the app | A unit vector in `loomo_mic` towards whoever said the wake word, one per wake word |
 
 The `/loomo/speaker/*` topics make the robot emit sound: they are inputs, like the head and wheel
@@ -319,9 +319,13 @@ commands. All audio topics are RELIABLE, keep-last 50 for the audio.
 
 **Speaker.** The subscription only queues the chunk. A writer thread feeds an `AudioTrack`
 (`MODE_STREAM`, `STREAM_MUSIC`, so Android mixes it with the TTS). The queue holds 500 ms; when it
-overflows, the oldest audio is dropped and counted. Playback starts once 100 ms are queued (or the
-first chunk has waited 100 ms, so a short sound plays), and the track is paused and flushed 300 ms
-after the written audio ran out. An underrun is a chunk arriving after the audio written so far
+overflows, the oldest audio is dropped and counted. Silence counts as no data: a chunk whose samples
+are all within `audio.speaker.silence_threshold` of zero (default 0, only exact zeros). This
+matters because `audio_capture` on an ALSA loopback publishes zeros all the time while nothing plays
+(~10 ms chunks, 320 bytes at 16 kHz mono). While paused, silent chunks are dropped, not queued.
+Playback starts once 100 ms are held from the first non-silent chunk on (or that chunk has waited
+100 ms, so a short sound plays). The track is paused and flushed after 300 ms of silence, or 300 ms
+after the written audio ran out with nothing new. Nothing assumes a chunk size. An underrun is a chunk arriving after the audio written so far
 should have finished (more than 20 ms late); the end of a sound is not one.
 
 **Microphone.** Segway's speech SDK gives one beamformed stream (`Recognizer.startBeamFormingListen`),
@@ -388,6 +392,7 @@ again after such an install, and check the `BridgeConfig` lines in logcat.
 | `tilt.pitch_offset_deg` | `0.0` | the same for the pitch (positive nose down) |
 | `dds.priority` | `true` | load `assets/fastdds_profiles.xml`: TF, `/loomo/odom`, `/loomo/joint_states` and the two head topics get their own Fast DDS sender thread instead of queueing behind the raw images (#17), and the `/loomo/mic/*` topics another; `false` runs with Fast DDS defaults |
 | `audio.speaker.enabled` | `true` | play `/loomo/speaker/audio` (see Audio) |
+| `audio.speaker.silence_threshold` | `0` | a speaker chunk whose samples are all within this of zero is silence and pauses the speaker like no data; 0 to 32767 |
 | `audio.tts.enabled` | `true` | say `/loomo/speaker/say` with Segway's TTS |
 | `audio.mic.enabled` | `true` | publish the microphone and the wake word's direction |
 | `audio.mic.sample_rate` | `16000` | the beamformed stream's rate in Hz, 8000 to 48000. The SDK does not report it; the default is not measured |

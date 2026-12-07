@@ -16,6 +16,7 @@ import com.segway.robot.sdk.voice.recognition.WakeupResult
 import org.ros2.rcljava.interfaces.MessageDefinition
 import org.ros2.rcljava.publisher.Publisher
 import org.ros2.rcljava.qos.QoSProfile
+import org.ros2.rcljava.qos.policies.Durability
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -116,7 +117,9 @@ class MicStream(
             audio_common_msgs.msg.AudioDataStamped::class.java, node, TOPIC_AUDIO_STAMPED, reliableKeepLast(AUDIO_HISTORY)
         ) { requestApply() }
         mInfoPublisher = node.node.createPublisher(
-            audio_common_msgs.msg.AudioInfo::class.java, TOPIC_INFO, reliableKeepLast(INFO_HISTORY)
+            audio_common_msgs.msg.AudioInfo::class.java, TOPIC_INFO,
+            // As audio_capture: reliable, transient local, depth 1, so a late subscriber gets it at once.
+            reliableKeepLast(INFO_HISTORY).setDurability(Durability.TRANSIENT_LOCAL)
         )
         mWakeupPublisher = node.node.createPublisher(
             geometry_msgs.msg.Vector3Stamped::class.java, TOPIC_WAKEUP, reliableKeepLast(WAKEUP_HISTORY)
@@ -361,7 +364,7 @@ class MicStream(
         private const val REARM_DELAY_MS = 500L
         private const val STOP_WAIT_MS = 1000L
         const val AUDIO_HISTORY = 50
-        const val INFO_HISTORY = 5
+        const val INFO_HISTORY = 1
         const val WAKEUP_HISTORY = 10
     }
 }
