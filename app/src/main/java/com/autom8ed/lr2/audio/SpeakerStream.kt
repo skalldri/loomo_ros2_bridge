@@ -1,0 +1,298 @@
+package com.autom8ed.lr2.audio
+
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.util.Log
+import com.autom8ed.lr2.LoomoStatus
+import com.autom8ed.lr2.RosNode
+import com.autom8ed.lr2.vision.reliableKeepLast
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Plays PCM audio streamed from ROS on the Loomo's speaker, in the layout of ros-drivers
+ * audio_common (`audio_capture` with `format:=wave` publishes exactly this):
+ *  - [TOPIC_INFO] (audio_common_msgs/AudioInfo): the format. Only coding_format "wave" with
+ *    sample_format "S16LE", 8-48 kHz, mono or stereo plays; any other format is refused, its
+ *    audio dropped and counted, and the speaker status on /diagnostics is ERROR until an accepted
+ *    format arrives. Before the first AudioInfo the speaker assumes [PcmFormat.DEFAULT].
+ *  - [TOPIC_AUDIO] (audio_common_msgs/AudioData): the samples, in chunks of any size.
+ *
+ * The subscription only queues the chunk. A writer thread feeds an AudioTrack (MODE_STREAM,
+ * STREAM_MUSIC, so Android mixes it with the SDK's text to speech):
+ *  - the queue holds [QUEUE_MS] of audio; on overflow the oldest is dropped and counted;
+ *  - playback starts once [PREBUFFER_MS] are queued (or the first chunk has waited that long);
+ *  - [IDLE_MS] after the written audio ran out, the track is paused and flushed.
+ * See [PlaybackGate] for the underrun count.
+ *
+ * Both topics are inputs of the app: they make the robot emit sound, and only the user or a node
+ * acting for the user publishes them.
+ */
+class SpeakerStream(node: RosNode) {
+
+    /** Everything that depends on the format; replaced as a whole when the format changes. */
+    private class Stream(val format: PcmFormat) {
+        val queue = ChunkQueue(format.bytesFor(QUEUE_MS), format.frameBytes)
+        val aligner = FrameAligner(format.frameBytes)
+        val gate = PlaybackGate(prebufferBytes = format.bytesFor(PREBUFFER_MS))
+    }
+
+    @Volatile private var mStream = Stream(PcmFormat.DEFAULT)
+    @Volatile private var mFormatFromInfo = false
+    @Volatile private var mRefused: String? = null
+    @Volatile private var mTrackError: String? = null
+    @Volatile private var mRunning = true
+
+    private val mChunks = AtomicLong()
+    private val mDropped = AtomicLong()
+    private val mRefusedChunks = AtomicLong()
+    private val mUnderruns = AtomicLong()
+
+    // Read by the diagnostics thread only.
+    private val mUnderrunWindow = WindowCounter(AudioStatus.WINDOW_S * NS_PER_S)
+    private val mDroppedWindow = WindowCounter(AudioStatus.WINDOW_S * NS_PER_S)
+    private val mRefusedWindow = WindowCounter(AudioStatus.WINDOW_S * NS_PER_S)
+
+    private val mThread = Thread({ writerLoop() }, "speaker-writer").apply { isDaemon = true }
+
+    init {
+        mThread.start()
+        node.node.createSubscription(
+            audio_common_msgs.msg.AudioInfo::class.java, TOPIC_INFO,
+            { msg: audio_common_msgs.msg.AudioInfo -> onInfo(msg) },
+            reliableKeepLast(INFO_HISTORY)
+        )
+        node.node.createSubscription(
+            audio_common_msgs.msg.AudioData::class.java, TOPIC_AUDIO,
+            { msg: audio_common_msgs.msg.AudioData -> onAudio(msg) },
+            reliableKeepLast(AUDIO_HISTORY)
+        )
+        Log.i(TAG, "speaker on $TOPIC_AUDIO, format from $TOPIC_INFO (default ${PcmFormat.DEFAULT}), " +
+            "queue $QUEUE_MS ms, prebuffer $PREBUFFER_MS ms, idle after $IDLE_MS ms")
+    }
+
+    private fun onInfo(msg: audio_common_msgs.msg.AudioInfo) {
+        if (!mRunning) return
+        val parsed = PcmFormat.parse(
+            channels = msg.channels.toInt() and 0xFF,
+            sampleRate = msg.sampleRate,
+            sampleFormat = msg.sampleFormat,
+            codingFormat = msg.codingFormat,
+            maxChannels = MAX_CHANNELS,
+        )
+        when (parsed) {
+            is PcmFormat.Parsed.Refused -> {
+                if (mRefused != parsed.reason) Log.e(TAG, "audio_info refused: ${parsed.reason}; dropping the audio")
+                mRefused = parsed.reason
+            }
+            is PcmFormat.Parsed.Accepted -> {
+                if (mRefused != null) Log.i(TAG, "audio_info accepted again: ${parsed.format}")
+                mRefused = null
+                mFormatFromInfo = true
+                if (parsed.format != mStream.format) {
+                    Log.i(TAG, "format ${mStream.format} -> ${parsed.format}")
+                    mStream = Stream(parsed.format)
+                }
+            }
+        }
+    }
+
+    private fun onAudio(msg: audio_common_msgs.msg.AudioData) {
+        if (!mRunning) return
+        val data = msg.data ?: return
+        if (data.isEmpty()) return
+        mChunks.incrementAndGet()
+        if (mRefused != null) {
+            mRefusedChunks.incrementAndGet()
+            return
+        }
+        val dropped = mStream.queue.offer(data)
+        if (dropped > 0) {
+            val total = mDropped.addAndGet(dropped.toLong())
+            // The first drop of an episode is worth a line; the diagnostics count the rest.
+            if (total == dropped.toLong() || total % 100 < dropped) {
+                Log.w(TAG, "speaker queue full ($QUEUE_MS ms): dropped $dropped oldest chunks ($total so far)")
+            }
+        }
+    }
+
+    private fun writerLoop() {
+        var current: Stream? = null
+        var track: AudioTrack? = null
+        try {
+            while (mRunning) {
+                val s = mStream
+                if (s !== current) {
+                    track?.let { releaseTrack(it) }
+                    track = null
+                    current = s
+                }
+                if (s.gate.state == PlaybackGate.State.IDLE) {
+                    if (!s.queue.awaitData(POLL_MS)) continue
+                    if (!s.gate.shouldStart(s.queue.queuedBytes(), System.nanoTime())) {
+                        Thread.sleep(PREBUFFER_POLL_MS)
+                        continue
+                    }
+                    val t = track ?: createTrack(s.format)
+                    if (t == null) {
+                        // Logged; drop what waits and try again later rather than spin.
+                        s.queue.clear()
+                        Thread.sleep(TRACK_RETRY_MS)
+                        continue
+                    }
+                    track = t
+                    t.play()
+                    s.gate.onStarted(System.nanoTime())
+                }
+                val t = track ?: continue
+                val chunk = s.queue.poll(POLL_MS)
+                if (chunk == null) {
+                    if (s.gate.shouldStop(System.nanoTime())) {
+                        t.pause()
+                        t.flush()
+                        s.gate.onStopped()
+                        s.aligner.reset()
+                    }
+                    continue
+                }
+                val aligned = s.aligner.align(chunk) ?: continue
+                if (s.gate.onWritten(s.format.durationNs(aligned.size), System.nanoTime())) {
+                    val n = mUnderruns.incrementAndGet()
+                    if (n == 1L || n % 100 == 0L) Log.w(TAG, "speaker underrun: the queue ran dry while playing ($n so far)")
+                }
+                writeFully(t, aligned)
+            }
+        } catch (e: InterruptedException) {
+            // stop()
+        } catch (t: Throwable) {
+            Log.e(TAG, "speaker writer failed; no more playback until the app restarts", t)
+            mTrackError = t.toString()
+        } finally {
+            track?.let { releaseTrack(it) }
+        }
+    }
+
+    private fun writeFully(t: AudioTrack, data: ByteArray) {
+        var off = 0
+        while (off < data.size && mRunning) {
+            val n = t.write(data, off, data.size - off)
+            if (n < 0) {
+                mTrackError = "AudioTrack.write returned $n"
+                Log.e(TAG, "AudioTrack.write returned $n; dropping ${data.size - off} bytes")
+                return
+            }
+            if (n == 0) {
+                // Paused or stopped under us; do not spin.
+                return
+            }
+            off += n
+        }
+        mTrackError = null
+    }
+
+    @Suppress("DEPRECATION") // AudioTrack.Builder needs API 23; the app runs on API 22.
+    private fun createTrack(format: PcmFormat): AudioTrack? {
+        val mask = if (format.channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+        val min = AudioTrack.getMinBufferSize(format.sampleRate, mask, AudioFormat.ENCODING_PCM_16BIT)
+        if (min <= 0) {
+            mTrackError = "getMinBufferSize($format) returned $min"
+            Log.e(TAG, "AudioTrack cannot play $format: getMinBufferSize returned $min")
+            return null
+        }
+        val size = maxOf(min, format.bytesFor(TRACK_BUFFER_MS))
+        return try {
+            val t = AudioTrack(
+                AudioManager.STREAM_MUSIC, format.sampleRate, mask, AudioFormat.ENCODING_PCM_16BIT,
+                size, AudioTrack.MODE_STREAM
+            )
+            if (t.state != AudioTrack.STATE_INITIALIZED) {
+                t.release()
+                mTrackError = "AudioTrack not initialised for $format"
+                Log.e(TAG, "AudioTrack not initialised for $format (buffer $size bytes)")
+                null
+            } else {
+                mTrackError = null
+                Log.i(TAG, "AudioTrack for $format, buffer $size bytes (${format.durationNs(size) / 1_000_000} ms, min $min), " +
+                    "output ${AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC)} Hz")
+                t
+            }
+        } catch (e: Exception) {
+            mTrackError = e.toString()
+            Log.e(TAG, "AudioTrack for $format failed", e)
+            null
+        }
+    }
+
+    private fun releaseTrack(t: AudioTrack) {
+        try {
+            if (t.playState != AudioTrack.PLAYSTATE_STOPPED) {
+                t.pause()
+                t.flush()
+            }
+            t.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "AudioTrack release failed", e)
+        }
+    }
+
+    fun stop() {
+        mRunning = false
+        mThread.interrupt()
+        try {
+            mThread.join(STOP_JOIN_MS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    /** The speaker's status for /diagnostics. Call from one thread (the diagnostics tick). */
+    fun statuses(): List<LoomoStatus.Status> {
+        val now = System.nanoTime()
+        val s = mStream
+        val bps = s.format.bytesPerSecond
+        return listOf(
+            AudioStatus.speaker(
+                AudioStatus.SpeakerHealth(
+                    format = s.format,
+                    formatFromInfo = mFormatFromInfo,
+                    refused = mRefused,
+                    trackError = mTrackError,
+                    playing = s.gate.state == PlaybackGate.State.PLAYING,
+                    queuedMs = (s.queue.queuedBytes().toLong() * 1000 / bps).toInt(),
+                    capacityMs = (s.queue.capacityBytes.toLong() * 1000 / bps).toInt(),
+                    underruns = mUnderrunWindow.update(now, mUnderruns.get()),
+                    droppedChunks = mDroppedWindow.update(now, mDropped.get()),
+                    refusedChunks = mRefusedWindow.update(now, mRefusedChunks.get()),
+                )
+            )
+        )
+    }
+
+    /** One StreamStats line: cumulative counts since the app started. */
+    fun statsLine(): String {
+        val s = mStream
+        return "audio speaker state=${s.gate.state} format=${s.format}${if (mFormatFromInfo) "" else " (default)"} " +
+            "queue=${s.queue.queuedBytes()} B chunks=${mChunks.get()} dropped=${mDropped.get()} " +
+            "underruns=${mUnderruns.get()} refused=${mRefusedChunks.get()}${mRefused?.let { " ($it)" } ?: ""}"
+    }
+
+    companion object {
+        private const val TAG = "Audio"
+        const val TOPIC_AUDIO = "/loomo/speaker/audio"
+        const val TOPIC_INFO = "/loomo/speaker/audio_info"
+        const val QUEUE_MS = 500
+        const val PREBUFFER_MS = 100
+        const val IDLE_MS = 300
+        /** The AudioTrack's own buffer, at least the platform minimum. */
+        const val TRACK_BUFFER_MS = 100
+        const val MAX_CHANNELS = 2
+        /** 50 chunks: 1.6 s of audio_capture's 32 ms chunks, so a burst is not lost in DDS. */
+        const val AUDIO_HISTORY = 50
+        const val INFO_HISTORY = 5
+        private const val POLL_MS = 20L
+        private const val PREBUFFER_POLL_MS = 5L
+        private const val TRACK_RETRY_MS = 1000L
+        private const val STOP_JOIN_MS = 500L
+        private const val NS_PER_S = 1_000_000_000L
+    }
+}
