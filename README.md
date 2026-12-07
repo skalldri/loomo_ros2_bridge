@@ -268,7 +268,8 @@ order. Near level it barely matters (0.08 degree of tilt at 10 degrees of pitch 
 
 Once a second (`LoomoDiagnostics.kt`), the app publishes:
 
-- `/diagnostics` (`diagnostic_msgs/DiagnosticArray`), the standard topic. It carries four statuses,
+- `/diagnostics` (`diagnostic_msgs/DiagnosticArray`), the standard topic. It carries four statuses
+  (and the three audio statuses, see Audio),
   all with `hardware_id` `loomo` and a name starting with `loomo: `, so an aggregator can group
   them. The levels are in `LoomoStatus.kt`.
 
@@ -293,6 +294,65 @@ Once a second (`LoomoDiagnostics.kt`), the app publishes:
 
 Messages are stamped on the Jetson's clock once the clock sync is ready, and with zero before. Unlike
 the sensor topics, they are published even when the sync is down. Nothing here commands the robot.
+
+### Audio
+
+The app plays audio from ROS on the Loomo's speaker, says text with Segway's text to speech, and
+publishes the microphones. Topic names and types follow ros-drivers
+[audio_common](https://github.com/ros-drivers/audio_common) (`audio_common_msgs`), so the stock
+`audio_capture` and `audio_play` nodes only need the namespace (`/loomo/speaker`, `/loomo/mic`).
+The code is in `app/src/main/java/com/autom8ed/lr2/audio/`; the logic is unit-tested on the JVM.
+The old `/loomo/bark` topic is gone.
+
+| Topic | Type | Direction | Meaning |
+|---|---|---|---|
+| `/loomo/speaker/audio` | `audio_common_msgs/AudioData` | to the app | PCM, interleaved signed 16-bit little-endian, in chunks of any size |
+| `/loomo/speaker/audio_info` | `audio_common_msgs/AudioInfo` | to the app | The format. Only `coding_format` `wave` with `sample_format` `S16LE`, 8-48 kHz, mono or stereo plays; anything else is refused (its audio dropped and counted, `loomo: Speaker` ERROR). Without one the app assumes 16 kHz mono |
+| `/loomo/speaker/say` | `std_msgs/String` | to the app | Said with Segway's TTS (`Speaker.speak`); an empty string stops the speech |
+| `/loomo/mic/audio` | `audio_common_msgs/AudioData` | from the app | Segway's beamformed microphone stream, 512 samples per chunk (32 ms at 16 kHz) |
+| `/loomo/mic/audio_stamped` | `audio_common_msgs/AudioDataStamped` | from the app | The same chunks, `frame_id` `loomo_mic`, stamped with the capture time of the first sample on the Jetson's clock |
+| `/loomo/mic/audio_info` | `audio_common_msgs/AudioInfo` | from the app | `wave`, `S16LE`, the configured rate and channels, every 5 s as `audio_capture` does |
+| `/loomo/mic/wakeup_direction` | `geometry_msgs/Vector3Stamped` | from the app | A unit vector in `loomo_mic` towards whoever said the wake word, one per wake word |
+
+The `/loomo/speaker/*` topics make the robot emit sound: they are inputs, like the head and wheel
+commands. All audio topics are RELIABLE, keep-last 50 for the audio.
+
+**Speaker.** The subscription only queues the chunk. A writer thread feeds an `AudioTrack`
+(`MODE_STREAM`, `STREAM_MUSIC`, so Android mixes it with the TTS). The queue holds 500 ms; when it
+overflows, the oldest audio is dropped and counted. Playback starts once 100 ms are queued (or the
+first chunk has waited 100 ms, so a short sound plays), and the track is paused and flushed 300 ms
+after the written audio ran out. An underrun is a chunk arriving after the audio written so far
+should have finished (more than 20 ms late); the end of a sound is not one.
+
+**Microphone.** Segway's speech SDK gives one beamformed stream (`Recognizer.startBeamFormingListen`),
+and while it runs the voice service does no wake-up. So the app streams only while
+`/loomo/mic/audio` or `/loomo/mic/audio_stamped` has a subscriber, and otherwise keeps the voice
+service in wake-up mode and publishes the wake word's direction. Switches run on one thread, in
+order, and a failed switch is retried every 2 s.
+
+Not yet measured on the robot:
+
+- **The format.** The SDK does not report it. 16 kHz, 16-bit mono comes from its unused
+  `SAMPLE_RATE` and `BIT_RATE` constants; set `audio.mic.sample_rate` and `audio.mic.channels` if a
+  measurement says otherwise. While streaming, a line every 10 s gives the callback sizes and the
+  measured byte rate (`adb logcat -s Audio:*`):
+  `mic 10.0 s: 312 callbacks, 320000 bytes, sizes 1024..1024 bytes, 32000 B/s measured; configured 16000 Hz x 1 ch S16LE = 32000 B/s; ...`
+- **The wake angle.** `WakeupResult.getAngle()` is an int with no documented unit or zero. The app
+  takes it as degrees, 0 straight ahead, positive counter-clockwise seen from above (REP-103), and
+  publishes `sign * angle + offset` (`audio.mic.wake_angle_sign`, `audio.mic.wake_angle_offset_deg`).
+  Each wake word logs the raw angle under `Audio`.
+- Whether wake-up mode carries on after a wake word: the app arms it again 0.5 s after each one.
+
+**Diagnostics.** Three more statuses on `/diagnostics`, each message with the reading and the
+threshold, for example `Underruns 3 in 10 s (WARN above 0)`:
+
+| Status | Levels |
+|---|---|
+| `loomo: Speaker` | ERROR for a refused format or an `AudioTrack` failure; WARN for underruns or dropped chunks in the last 10 s. Values: format, queue, counts |
+| `loomo: Microphone` | ERROR when the voice service is unbound or a mode switch failed; WARN when streaming below 90 % of the configured byte rate (judged over at least 2 s) |
+| `loomo: Text to speech` | ERROR when the speech service is unbound; WARN for errors in the last 10 s |
+
+`StreamStats` adds an `audio speaker ...` and an `audio mic ...` line with the cumulative counts.
 
 ### Configuration
 
@@ -326,7 +386,14 @@ again after such an install, and check the `BridgeConfig` lines in logcat.
 | `tf.odom` | `false` | publish `loomo_odom -> base_odom` (the Pose2D odometry) on `/tf`. Off by default: an odometry filter on the ROS side fuses `/loomo/odom` and owns `base_odom`'s parent (a frame has only one). Set `true` when nothing else publishes it |
 | `tilt.roll_offset_deg` | `0.0` | the base's roll on a level floor, in degrees, ROS sign (positive right side down); subtracted from the roll in `base_odom -> base_link` so a level base reads 0 (see TF, odometry and joint states). -5 to 5 |
 | `tilt.pitch_offset_deg` | `0.0` | the same for the pitch (positive nose down) |
-| `dds.priority` | `true` | load `assets/fastdds_profiles.xml`: TF, `/loomo/odom`, `/loomo/joint_states` and the two head topics get their own Fast DDS sender thread instead of queueing behind the raw images (#17); `false` runs with Fast DDS defaults |
+| `dds.priority` | `true` | load `assets/fastdds_profiles.xml`: TF, `/loomo/odom`, `/loomo/joint_states` and the two head topics get their own Fast DDS sender thread instead of queueing behind the raw images (#17), and the `/loomo/mic/*` topics another; `false` runs with Fast DDS defaults |
+| `audio.speaker.enabled` | `true` | play `/loomo/speaker/audio` (see Audio) |
+| `audio.tts.enabled` | `true` | say `/loomo/speaker/say` with Segway's TTS |
+| `audio.mic.enabled` | `true` | publish the microphone and the wake word's direction |
+| `audio.mic.sample_rate` | `16000` | the beamformed stream's rate in Hz, 8000 to 48000. The SDK does not report it; the default is not measured |
+| `audio.mic.channels` | `1` | its channels, 1 to 8 |
+| `audio.mic.wake_angle_sign` | `1` | `1` or `-1`: the direction is `sign * angle + offset` degrees, counter-clockwise from straight ahead |
+| `audio.mic.wake_angle_offset_deg` | `0.0` | the offset, -360 to 360 |
 
 ## Preservation
 The Loomo was discontinued at some point between 2019 and 2024. For now, the SDK documentation is still available [here](https://developer.segwayrobotics.com/developer/documents/segway-robots-sdk.html), and the SDK libraries can still be downloaded from the online Maven repositories.
