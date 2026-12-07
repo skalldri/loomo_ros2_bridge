@@ -54,6 +54,23 @@ import java.util.Properties
  *    pitch, in degrees with the ROS signs, subtracted before base_odom -> base_link is published,
  *    so a level base reads 0 (default 0, -5..5). Set them to what the app reads on a level floor;
  *    see TiltOffset.
+ *  - `audio.speaker.enabled`: play /loomo/speaker/audio on the speaker (default true); see
+ *    audio.SpeakerStream.
+ *  - `audio.speaker.silence_threshold`: a speaker chunk whose samples are all within this of
+ *    zero is silence, which pauses the speaker like no data (default 0: only exact zeros;
+ *    0..32767); see audio.SilenceDetector.
+ *  - `audio.tts.enabled`: say /loomo/speaker/say with Segway's text to speech (default true); see
+ *    audio.SdkTts.
+ *  - `audio.mic.enabled`: publish the microphone and the wake word's direction (default true);
+ *    see audio.MicStream.
+ *  - `audio.mic.sample_rate`, `audio.mic.channels`: the format of Segway's beamformed stream,
+ *    which the SDK does not report (default 16000 Hz and 1, from the SDK's unused constants; not
+ *    measured). Published in /loomo/mic/audio_info; the "Audio" logcat lines give the measured
+ *    byte rate to check them against.
+ *  - `audio.mic.wake_angle_sign` (1 or -1), `audio.mic.wake_angle_offset_deg` (-360..360): the
+ *    wake word's direction is `sign * angle + offset` degrees, counter-clockwise from straight
+ *    ahead (default 1 and 0). The SDK documents neither the unit nor the zero; see
+ *    audio.WakeDirection.
  */
 class BridgeConfig private constructor(private val values: Map<String, String>, private val sources: String) {
 
@@ -79,6 +96,15 @@ class BridgeConfig private constructor(private val values: Map<String, String>, 
         pitchDeg = double("tilt.pitch_offset_deg", 0.0, min = -TiltOffset.MAX_DEG, max = TiltOffset.MAX_DEG)
     )
 
+    val audioSpeaker = bool("audio.speaker.enabled", true)
+    val speakerSilenceThreshold = int("audio.speaker.silence_threshold", 0, min = 0, max = 32767)
+    val audioTts = bool("audio.tts.enabled", true)
+    val audioMic = bool("audio.mic.enabled", true)
+    val micSampleRate = int("audio.mic.sample_rate", 16000, min = 8000, max = 48000)
+    val micChannels = int("audio.mic.channels", 1, min = 1, max = 8)
+    val wakeAngleSign = if (choice("audio.mic.wake_angle_sign", listOf("1", "+1", "-1"), "1") == "-1") -1 else 1
+    val wakeAngleOffsetDeg = double("audio.mic.wake_angle_offset_deg", 0.0, min = -360.0, max = 360.0)
+
     private fun stream(name: String, raw: Boolean, h264: Boolean) = Stream(
         name,
         enabled = bool("$name.enabled", true),
@@ -98,11 +124,12 @@ class BridgeConfig private constructor(private val values: Map<String, String>, 
         }
     }
 
-    private fun int(key: String, default: Int, min: Int): Int {
+    private fun int(key: String, default: Int, min: Int, max: Int = Int.MAX_VALUE): Int {
         val v = values[key]?.trim() ?: return default
         val n = v.toIntOrNull()
-        if (n == null || n < min) {
-            Log.e(TAG, "$key=\"$v\" is not an integer >= $min; using $default")
+        if (n == null || n < min || n > max) {
+            val range = if (max == Int.MAX_VALUE) ">= $min" else "in $min..$max"
+            Log.e(TAG, "$key=\"$v\" is not an integer $range; using $default")
             return default
         }
         return n
@@ -133,6 +160,9 @@ class BridgeConfig private constructor(private val values: Map<String, String>, 
         Log.i(TAG, "queue.depth=$queueDepth stats.tagFrameNum=$tagFrameNum stats.periodS=$statsPeriodS dds.priority=$ddsPriority clock.sync=$clockSync clock.server=$clockServer")
         Log.i(TAG, "odom.twist=${if (odomTwistPoseDiff) "pose_diff" else "sdk"} odom.twist_window_s=$odomTwistWindowS tf.odom=$tfOdom head.imu=$headImu")
         Log.i(TAG, "$tiltOffset")
+        Log.i(TAG, "audio.speaker.enabled=$audioSpeaker audio.speaker.silence_threshold=$speakerSilenceThreshold audio.tts.enabled=$audioTts audio.mic.enabled=$audioMic " +
+            "audio.mic.sample_rate=$micSampleRate audio.mic.channels=$micChannels " +
+            "audio.mic.wake_angle_sign=$wakeAngleSign audio.mic.wake_angle_offset_deg=$wakeAngleOffsetDeg")
         for (k in values.keys.sorted()) {
             if (k !in KNOWN_KEYS) Log.w(TAG, "unknown key \"$k\" ignored")
         }
@@ -147,7 +177,10 @@ class BridgeConfig private constructor(private val values: Map<String, String>, 
             "fisheye.enabled", "fisheye.raw", "fisheye.h264",
             "queue.depth", "stats.tagFrameNum", "stats.periodS", "dds.priority",
             "clock.sync", "clock.server", "odom.twist", "odom.twist_window_s", "tf.odom", "head.imu",
-            "tilt.roll_offset_deg", "tilt.pitch_offset_deg"
+            "tilt.roll_offset_deg", "tilt.pitch_offset_deg",
+            "audio.speaker.enabled", "audio.speaker.silence_threshold", "audio.tts.enabled", "audio.mic.enabled",
+            "audio.mic.sample_rate", "audio.mic.channels",
+            "audio.mic.wake_angle_sign", "audio.mic.wake_angle_offset_deg"
         )
 
         fun load(context: Context, intent: Intent?): BridgeConfig {

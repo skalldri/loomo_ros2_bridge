@@ -16,6 +16,11 @@
   only orders whole samples (a small one would still wait for a whole 307 KB image), and a
   bandwidth limit caps throughput.
 
+  The microphone's topics get a flow controller of their own, "audio", for the same reason: a
+  32 ms chunk (1 KB at 16 kHz mono) must not wait behind the queued images, or the stream stutters
+  at the receiver. It is separate from small_topics so audio and TF don't queue behind each other
+  either. The speaker's topics are subscriptions; flow controllers only order what the app sends.
+
   rmw_fastrtps (jazzy) looks a writer profile up by the ROS topic name ("/tf", not "rt/tf"), forces
   only publishMode/kind from RMW_FASTRTPS_PUBLICATION_MODE and keeps flow_controller_name. A named
   profile starts from blank defaults, so each one states its publishMode in full.
@@ -27,6 +32,10 @@
         <flow_controller_descriptor_list>
           <flow_controller_descriptor>
             <name>small_topics</name>
+            <scheduler>FIFO</scheduler>
+          </flow_controller_descriptor>
+          <flow_controller_descriptor>
+            <name>audio</name>
             <scheduler>FIFO</scheduler>
           </flow_controller_descriptor>
         </flow_controller_descriptor_list>
@@ -74,6 +83,42 @@
         <publishMode>
           <kind>ASYNCHRONOUS</kind>
           <flow_controller_name>small_topics</flow_controller_name>
+        </publishMode>
+      </qos>
+    </data_writer>
+
+    <data_writer profile_name="/loomo/mic/audio">
+      <qos>
+        <publishMode>
+          <kind>ASYNCHRONOUS</kind>
+          <flow_controller_name>audio</flow_controller_name>
+        </publishMode>
+      </qos>
+    </data_writer>
+
+    <data_writer profile_name="/loomo/mic/audio_stamped">
+      <qos>
+        <publishMode>
+          <kind>ASYNCHRONOUS</kind>
+          <flow_controller_name>audio</flow_controller_name>
+        </publishMode>
+      </qos>
+    </data_writer>
+
+    <data_writer profile_name="/loomo/mic/audio_info">
+      <qos>
+        <publishMode>
+          <kind>ASYNCHRONOUS</kind>
+          <flow_controller_name>audio</flow_controller_name>
+        </publishMode>
+      </qos>
+    </data_writer>
+
+    <data_writer profile_name="/loomo/mic/wakeup_direction">
+      <qos>
+        <publishMode>
+          <kind>ASYNCHRONOUS</kind>
+          <flow_controller_name>audio</flow_controller_name>
         </publishMode>
       </qos>
     </data_writer>

@@ -30,6 +30,11 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import com.autom8ed.lr2.vision.CameraInterface
 import com.autom8ed.lr2.vision.FrameStamp
+import com.autom8ed.lr2.audio.MicStream
+import com.autom8ed.lr2.audio.PcmFormat
+import com.autom8ed.lr2.audio.SdkTts
+import com.autom8ed.lr2.audio.SpeakerStream
+import com.autom8ed.lr2.audio.WakeDirection
 
 
 class MainActivity : ComponentActivity() {
@@ -40,7 +45,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var mSensorInterface: SensorInterface
     private lateinit var mTfPublisher: TfPublisher
     private lateinit var mHeadInterface: HeadInterface
-    private lateinit var mAudioInterface: AudioInterface
+    // Audio: the speaker stream, the SDK's text to speech and the microphone; null when disabled.
+    private var mSpeakerStream: SpeakerStream? = null
+    private var mSdkTts: SdkTts? = null
+    private var mMicStream: MicStream? = null
     private lateinit var mWatchdog: Watchdog
     private lateinit var mStatsReporter: StatsReporter
     private lateinit var mDiagnostics: LoomoDiagnostics
@@ -257,8 +265,6 @@ class MainActivity : ComponentActivity() {
 
         mHeadInterface = HeadInterface(this, mNode)
 
-        mAudioInterface = AudioInterface(this, mNode)
-
         mSensorInterface = SensorInterface(this, mNode)
 
         mTfPublisher = TfPublisher(this, mNode, mSensorInterface, config)
@@ -279,6 +285,8 @@ class MainActivity : ComponentActivity() {
         // The battery, the base's state and the app's health on /diagnostics, once a second.
         mDiagnostics = LoomoDiagnostics(this, mNode, mJetsonLink)
         mDiagnostics.start()
+
+        startAudio(config)
 
         mCameraInterface = CameraInterface(this, mNode, mTfPublisher, mStatsReporter, config)
 
@@ -317,6 +325,46 @@ class MainActivity : ComponentActivity() {
         rosExecutor!!.spin()
     }
 
+    /** The speaker stream, text to speech and microphone, each unless disabled in BridgeConfig. */
+    private fun startAudio(config: BridgeConfig) {
+        // An audio failure must not take the app down with it (and the drive gate with it).
+        try {
+            if (config.audioSpeaker) {
+                SpeakerStream(mNode, config.speakerSilenceThreshold).also { s ->
+                    mSpeakerStream = s
+                    mDiagnostics.addSource { s.statuses() }
+                    mStatsReporter.registerExtra { s.statsLine() }
+                }
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "speaker stream start failed", t)
+        }
+        try {
+            if (config.audioTts) {
+                SdkTts(this, mNode).also { t ->
+                    mSdkTts = t
+                    mDiagnostics.addSource { t.statuses() }
+                }
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "text to speech start failed", t)
+        }
+        try {
+            if (config.audioMic) {
+                val format = PcmFormat(config.micSampleRate, config.micChannels)
+                val wake = WakeDirection(config.wakeAngleSign, config.wakeAngleOffsetDeg)
+                MicStream(this, mNode, format, wake).also { m ->
+                    mMicStream = m
+                    m.start()
+                    mDiagnostics.addSource { m.statuses() }
+                    mStatsReporter.registerExtra { m.statsLine() }
+                }
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "microphone start failed", t)
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         stopDriving()
@@ -334,6 +382,12 @@ class MainActivity : ComponentActivity() {
         if (this::mDiagnostics.isInitialized) {
             mDiagnostics.stop()
         }
+        mMicStream?.stop()
+        mMicStream = null
+        mSdkTts?.stop()
+        mSdkTts = null
+        mSpeakerStream?.stop()
+        mSpeakerStream = null
     }
 
     override fun onResume() {
