@@ -96,6 +96,9 @@ class MicArrayService : Service() {
     }
 
     private val binder = object : IMicArray.Stub() {
+        // Open to any caller: it reveals nothing, and a client must be able to ask before anything else.
+        override fun protocolVersion(): Int = IMicArray.PROTOCOL_VERSION
+
         override fun register(listener: IMicArrayListener?) {
             checkCaller()
             if (listener == null) return

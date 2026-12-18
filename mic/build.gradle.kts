@@ -24,8 +24,10 @@ android {
         minSdk = 22
         // The Loomo runs Android 5.1 (API 22); a system app gains nothing from a newer target.
         targetSdk = 22
+        // The helper's own version, bumped by hand only when the helper changes (not with the
+        // bridge app). Compatibility is decided by IMicArray.PROTOCOL_VERSION, named here too.
         versionCode = 1
-        versionName = "1.0"
+        versionName = "1.0 (protocol 1)"
     }
 
     buildTypes {
