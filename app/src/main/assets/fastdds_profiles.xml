@@ -17,9 +17,9 @@
   bandwidth limit caps throughput.
 
   The microphone's topics get a flow controller of their own, "audio", for the same reason: a
-  32 ms chunk (1 KB at 16 kHz mono) must not wait behind the queued images, or the stream stutters
-  at the receiver. It is separate from small_topics so audio and TF don't queue behind each other
-  either. The speaker's topics are subscriptions; flow controllers only order what the app sends.
+  32 ms chunk (1 KB mono, 6 KB for the 6-channel array at 16 kHz) must not wait behind the queued
+  images, or the stream stutters at the receiver. It is separate from small_topics so audio and TF
+  don't queue behind each other either. The speaker's topics are subscriptions; flow controllers only order what the app sends.
 
   rmw_fastrtps (jazzy) looks a writer profile up by the ROS topic name ("/tf", not "rt/tf"), forces
   only publishMode/kind from RMW_FASTRTPS_PUBLICATION_MODE and keeps flow_controller_name. A named
@@ -114,7 +114,16 @@
       </qos>
     </data_writer>
 
-    <data_writer profile_name="/loomo/mic/wakeup_direction">
+    <data_writer profile_name="/loomo/mic/array/audio">
+      <qos>
+        <publishMode>
+          <kind>ASYNCHRONOUS</kind>
+          <flow_controller_name>audio</flow_controller_name>
+        </publishMode>
+      </qos>
+    </data_writer>
+
+    <data_writer profile_name="/loomo/mic/array/audio_info">
       <qos>
         <publishMode>
           <kind>ASYNCHRONOUS</kind>
