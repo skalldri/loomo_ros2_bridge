@@ -1,10 +1,13 @@
 package com.autom8ed.lr2.audio
 
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.DeadObjectException
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
@@ -42,6 +45,12 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * Binding: by explicit Intent; retried every [RETRY_MS] ms while the helper is missing, refuses,
  * or has died. Helper calls arrive on one binder thread at a time (the listener is oneway).
+ *
+ * Protocol: right after binding, the helper's IMicArray.protocolVersion() must equal
+ * [MicProtocol.BRIDGE]. A helper that answers another number, nothing, or an exception is not
+ * used: the bridge unbinds and asks again every [MicProtocol.MISMATCH_RETRY_MS] ms, or at once
+ * when the helper's package is installed, replaced or removed. Every failure stays inside this
+ * class; the rest of the app runs without the microphone.
  */
 class MicStream(
     private val ctx: Context,
@@ -62,12 +71,17 @@ class MicStream(
     @Volatile private var mHelper = HelperState.UNBOUND
     @Volatile private var mError: String? = null
     @Volatile private var mHelperStatus: String? = null
+    @Volatile private var mHelperVersionName: String? = null
+    @Volatile private var mHandshake: MicProtocol.Handshake? = null
     @Volatile private var mLastWindow: CaptureMeter.Window? = null
 
     // Executor thread only.
     private var mBinding = false
     private var mMic: IMicArray? = null
     private var mMicBinder: IBinder? = null
+    /** No bind before this elapsedRealtime, after a protocol mismatch. */
+    private var mNotBeforeMs = 0L
+    private var mReceiverRegistered = false
 
     // Listener thread (one call at a time); mLock guards against a reset from the executor.
     private val mLock = Any()
@@ -116,6 +130,18 @@ class MicStream(
 
     private val mDeath = IBinder.DeathRecipient { post { onHelperLost("died") } }
 
+    /** The helper installed, replaced or removed: check it now rather than at the next retry. */
+    private val mPackageReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.data?.schemeSpecificPart != HELPER_PACKAGE) return
+            Log.i(TAG, "the mic-array helper's package changed (${intent.action}); checking it now")
+            post {
+                mNotBeforeMs = 0L
+                connect()
+            }
+        }
+    }
+
     fun start() {
         if (mRunning || this::mArrayPublisher.isInitialized) return
         mArrayPublisher = node.node.createPublisher(
@@ -134,21 +160,46 @@ class MicStream(
 
         mExecutor.scheduleAtFixedRate({ guard { publishInfo() } }, 0, INFO_PERIOD_MS, TimeUnit.MILLISECONDS)
         mExecutor.scheduleAtFixedRate({ guard { logWindow() } }, LOG_PERIOD_MS, LOG_PERIOD_MS, TimeUnit.MILLISECONDS)
+        registerPackageReceiver()
         mExecutor.scheduleWithFixedDelay({ guard { connect() } }, 0, RETRY_MS, TimeUnit.MILLISECONDS)
         Log.i(TAG, "microphone array: ${MicArrayDecoder.FORMAT} on $TOPIC_ARRAY_AUDIO, channel $monoChannel as " +
             "$MONO_FORMAT on $TOPIC_AUDIO and $TOPIC_AUDIO_STAMPED, chunks of $CHUNK_FRAMES frames, " +
-            "from the helper $HELPER_PACKAGE")
+            "from the helper $HELPER_PACKAGE, protocol ${MicProtocol.BRIDGE}")
     }
 
     fun stop() {
         if (!mRunning) return
         mRunning = false
+        if (mReceiverRegistered) {
+            try {
+                ctx.unregisterReceiver(mPackageReceiver)
+            } catch (e: Exception) {
+                Log.w(TAG, "unregistering the package receiver failed", e)
+            }
+            mReceiverRegistered = false
+        }
         try {
             mExecutor.submit { guard { disconnect() } }.get(STOP_WAIT_MS, TimeUnit.MILLISECONDS)
         } catch (e: Exception) {
             Log.w(TAG, "stopping the microphone timed out or failed", e)
         }
         mExecutor.shutdownNow()
+    }
+
+    /** Package broadcasts are system broadcasts: no export flag needed. Optional: the retry covers it. */
+    private fun registerPackageReceiver() {
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addDataScheme("package")
+        }
+        try {
+            ctx.registerReceiver(mPackageReceiver, filter)
+            mReceiverRegistered = true
+        } catch (e: Exception) {
+            Log.w(TAG, "no package receiver; noticing a new helper by the slow retry only", e)
+        }
     }
 
     /** As audio_capture: reliable, transient local, depth 1, so a late subscriber gets it at once. */
@@ -164,19 +215,27 @@ class MicStream(
 
     // ---- Executor thread only, down to onRaw. ----
 
-    /** Binds the helper unless it is bound or binding; every [RETRY_MS] ms. */
+    /**
+     * Binds the helper unless it is bound or binding; every [RETRY_MS] ms, but after a protocol
+     * mismatch not before [mNotBeforeMs].
+     */
     private fun connect() {
         if (!mRunning || mBinding) return
-        try {
+        val info = try {
             ctx.packageManager.getPackageInfo(HELPER_PACKAGE, 0)
         } catch (e: PackageManager.NameNotFoundException) {
             if (mHelper != HelperState.NOT_INSTALLED) {
                 Log.e(TAG, "the mic-array helper $HELPER_PACKAGE is not installed; checking every $RETRY_MS ms")
             }
             mHelper = HelperState.NOT_INSTALLED
+            mHelperVersionName = null
+            mHandshake = null
+            mNotBeforeMs = 0L
             return
         }
+        mHelperVersionName = info.versionName
         if (mHelper == HelperState.NOT_INSTALLED) mHelper = HelperState.UNBOUND
+        if (SystemClock.elapsedRealtime() < mNotBeforeMs) return
         val intent = Intent().setComponent(ComponentName(HELPER_PACKAGE, HELPER_SERVICE))
         val ok = try {
             ctx.bindService(intent, mConnection, Context.BIND_AUTO_CREATE)
@@ -199,6 +258,32 @@ class MicStream(
     private fun onHelperConnected(service: IBinder) {
         if (!mRunning || !mBinding) return
         val mic = IMicArray.Stub.asInterface(service)
+        val handshake = try {
+            MicProtocol.check(mic.protocolVersion())
+        } catch (e: DeadObjectException) {
+            onHelperLost("died during the protocol check")
+            return
+        } catch (e: Exception) {
+            // SecurityException, RemoteException, or a helper that throws: not a helper we can use.
+            MicProtocol.failed(e)
+        }
+        if (handshake != mHandshake || mHelper != HelperState.MISMATCH) {
+            if (handshake.compatible) {
+                Log.i(TAG, "${handshake.describe()} (helper version $mHelperVersionName)")
+            } else {
+                Log.e(TAG, "${handshake.describe()} (helper version $mHelperVersionName); not using it, " +
+                    "checking again every ${MicProtocol.MISMATCH_RETRY_MS / 1000} s or when it is reinstalled")
+            }
+        }
+        mHandshake = handshake
+        if (!handshake.compatible) {
+            mHelper = HelperState.MISMATCH
+            mNotBeforeMs = SystemClock.elapsedRealtime() + MicProtocol.MISMATCH_RETRY_MS
+            disconnect()
+            return
+        }
+        mNotBeforeMs = 0L
+        if (mHelper == HelperState.MISMATCH) mHelper = HelperState.UNBOUND
         mMic = mic
         mMicBinder = service
         try {
@@ -359,6 +444,8 @@ class MicStream(
             AudioStatus.microphone(
                 AudioStatus.MicHealth(
                     helper = mHelper,
+                    helperVersionName = mHelperVersionName,
+                    handshake = mHandshake,
                     error = mError,
                     helperStatus = mHelperStatus,
                     measuredBytesPerSecond = w?.bytesPerSecond,

@@ -75,11 +75,17 @@ object AudioStatus {
     enum class HelperState(val label: String) {
         NOT_INSTALLED("not installed"),
         UNBOUND("not bound"),
+        /** Installed and answering, but not speaking the bridge's protocol: not used. */
+        MISMATCH("protocol mismatch"),
         BOUND("bound"),
     }
 
     data class MicHealth(
         val helper: HelperState,
+        /** The helper's versionName from PackageManager; null when not installed. */
+        val helperVersionName: String?,
+        /** The last protocol check; null before the first one. */
+        val handshake: MicProtocol.Handshake?,
         /** The last failure to bind or register, while it lasts. */
         val error: String?,
         /** The helper's own report (IMicArray.status), when bound. */
@@ -101,6 +107,13 @@ object AudioStatus {
         val expected = MicArrayDecoder.RAW_BYTES_PER_SECOND.toDouble()
         val values = ArrayList<Pair<String, String>>().apply {
             add("helper" to h.helper.label)
+            add("helper_installed" to (h.helper != HelperState.NOT_INSTALLED).toString())
+            add("helper_protocol" to when {
+                h.handshake == null -> "not checked"
+                else -> h.handshake.helperProtocol?.toString() ?: "unknown"
+            })
+            add("bridge_protocol" to MicProtocol.BRIDGE.toString())
+            add("helper_version_name" to (h.helperVersionName ?: "-"))
             if (h.helperStatus != null) add("helper_status" to h.helperStatus)
             add("array_format" to MicArrayDecoder.FORMAT.toString())
             add("mono_channel" to h.monoChannel.toString())
@@ -113,8 +126,11 @@ object AudioStatus {
             add("dropped_chunks_${WINDOW_S}s" to h.droppedChunks.toString())
         }
         when (h.helper) {
-            HelperState.NOT_INSTALLED -> return Status(
-                MICROPHONE, ERROR, "Mic-array helper not installed (package ${HELPER_PACKAGE}; adb install mic-platform.apk)", values
+            HelperState.NOT_INSTALLED -> return Status(MICROPHONE, ERROR, "Mic helper not installed ($HELPER_PACKAGE)", values)
+            HelperState.MISMATCH -> return Status(
+                MICROPHONE, ERROR,
+                h.handshake?.describe() ?: "Mic helper protocol unknown, the bridge needs ${MicProtocol.BRIDGE}",
+                values
             )
             HelperState.UNBOUND -> return Status(
                 MICROPHONE, ERROR, "Not bound to the mic-array helper" + (h.error?.let { ": $it" } ?: ""), values

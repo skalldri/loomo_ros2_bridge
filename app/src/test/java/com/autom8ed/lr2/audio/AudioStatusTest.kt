@@ -54,7 +54,8 @@ class AudioStatusTest {
     }
 
     private val micStreaming = AudioStatus.MicHealth(
-        helper = AudioStatus.HelperState.BOUND, error = null, helperStatus = "recording",
+        helper = AudioStatus.HelperState.BOUND, helperVersionName = "1.0 (protocol 1)",
+        handshake = MicProtocol.check(MicProtocol.BRIDGE), error = null, helperStatus = "recording",
         measuredBytesPerSecond = 386000.0, spanS = 10.0, resyncs = 0, lostBuffers = 0, droppedChunks = 0,
         monoChannel = 3,
     )
@@ -99,10 +100,50 @@ class AudioStatusTest {
     }
 
     @Test
+    fun micStreamingShowsTheProtocolsAndVersion() {
+        val s = AudioStatus.microphone(micStreaming)
+        assertTrue(s.values.contains("helper_installed" to "true"))
+        assertTrue(s.values.contains("helper_protocol" to "1"))
+        assertTrue(s.values.contains("bridge_protocol" to "1"))
+        assertTrue(s.values.contains("helper_version_name" to "1.0 (protocol 1)"))
+    }
+
+    @Test
     fun micHelperNotInstalledIsAnError() {
-        val s = AudioStatus.microphone(micStreaming.copy(helper = AudioStatus.HelperState.NOT_INSTALLED))
+        val s = AudioStatus.microphone(
+            micStreaming.copy(helper = AudioStatus.HelperState.NOT_INSTALLED, helperVersionName = null, handshake = null)
+        )
         assertEquals(LoomoStatus.ERROR, s.level)
-        assertTrue(s.message, s.message.startsWith("Mic-array helper not installed"))
+        assertEquals("Mic helper not installed (com.autom8ed.lr2.mic)", s.message)
+        assertTrue(s.values.contains("helper_installed" to "false"))
+        assertTrue(s.values.contains("helper_protocol" to "not checked"))
+        assertTrue(s.values.contains("bridge_protocol" to "1"))
+        assertTrue(s.values.contains("helper_version_name" to "-"))
+    }
+
+    @Test
+    fun micHelperOtherProtocolIsAnErrorWithBothNumbers() {
+        val s = AudioStatus.microphone(
+            micStreaming.copy(
+                helper = AudioStatus.HelperState.MISMATCH, helperVersionName = "2.0 (protocol 2)",
+                handshake = MicProtocol.check(2, bridge = 1),
+            )
+        )
+        assertEquals(LoomoStatus.ERROR, s.level)
+        assertEquals("Mic helper protocol 2, the bridge needs 1", s.message)
+        assertTrue(s.values.contains("helper_installed" to "true"))
+        assertTrue(s.values.contains("helper_protocol" to "2"))
+        assertTrue(s.values.contains("helper_version_name" to "2.0 (protocol 2)"))
+    }
+
+    @Test
+    fun micHelperWithoutProtocolVersionIsAnError() {
+        val s = AudioStatus.microphone(
+            micStreaming.copy(helper = AudioStatus.HelperState.MISMATCH, handshake = MicProtocol.check(0, bridge = 1))
+        )
+        assertEquals(LoomoStatus.ERROR, s.level)
+        assertEquals("Mic helper protocol unknown (no protocolVersion), the bridge needs 1", s.message)
+        assertTrue(s.values.contains("helper_protocol" to "unknown"))
     }
 
     @Test
