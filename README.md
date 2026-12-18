@@ -298,7 +298,7 @@ the sensor topics, they are published even when the sync is down. Nothing here c
 ### Audio
 
 The app plays audio from ROS on the Loomo's speaker, says text with Segway's text to speech, and
-publishes the microphones. Topic names and types follow ros-drivers
+publishes the raw microphone array (all the time) and one of its microphones as mono. Topic names and types follow ros-drivers
 [audio_common](https://github.com/ros-drivers/audio_common) (`audio_common_msgs`), so the stock
 `audio_capture` and `audio_play` nodes only need the namespace (`/loomo/speaker`, `/loomo/mic`).
 The code is in `app/src/main/java/com/autom8ed/lr2/audio/`; the logic is unit-tested on the JVM.
@@ -309,10 +309,11 @@ The old `/loomo/bark` topic is gone.
 | `/loomo/speaker/audio` | `audio_common_msgs/AudioData` | to the app | PCM, interleaved signed 16-bit little-endian, in chunks of any size |
 | `/loomo/speaker/audio_info` | `audio_common_msgs/AudioInfo` | to the app | The format. Only `coding_format` `wave` with `sample_format` `S16LE`, 8-48 kHz, mono or stereo plays; anything else is refused (its audio dropped and counted, `loomo: Speaker` ERROR). Without one the app assumes 16 kHz mono |
 | `/loomo/speaker/say` | `std_msgs/String` | to the app | Said with Segway's TTS (`Speaker.speak`); an empty string stops the speech |
-| `/loomo/mic/audio` | `audio_common_msgs/AudioData` | from the app | Segway's beamformed microphone stream, 512 samples per chunk (32 ms at 16 kHz) |
+| `/loomo/mic/array/audio` | `audio_common_msgs/AudioData` | from the app | The raw microphone array: 6 channels, interleaved S16LE in the array's channel order 0..5, 16 kHz, 512 frames per chunk (32 ms, 6 KB) |
+| `/loomo/mic/array/audio_info` | `audio_common_msgs/AudioInfo` | from the app | `wave`, `S16LE`, 6 channels, 16000 Hz, bitrate 1536000; every 5 s and transient local (depth 1) as `audio_capture` does |
+| `/loomo/mic/audio` | `audio_common_msgs/AudioData` | from the app | One channel of the array (`audio.mic.mono_channel`, default 3) as mono S16LE, 512 samples per chunk (32 ms at 16 kHz) |
 | `/loomo/mic/audio_stamped` | `audio_common_msgs/AudioDataStamped` | from the app | The same chunks, `frame_id` `loomo_mic`, stamped with the capture time of the first sample on the Jetson's clock |
-| `/loomo/mic/audio_info` | `audio_common_msgs/AudioInfo` | from the app | `wave`, `S16LE`, the configured rate and channels, every 5 s and transient local (depth 1) as `audio_capture` does |
-| `/loomo/mic/wakeup_direction` | `geometry_msgs/Vector3Stamped` | from the app | A unit vector in `loomo_mic` towards whoever said the wake word, one per wake word |
+| `/loomo/mic/audio_info` | `audio_common_msgs/AudioInfo` | from the app | `wave`, `S16LE`, 1 channel, 16000 Hz; every 5 s and transient local (depth 1) |
 
 The `/loomo/speaker/*` topics make the robot emit sound: they are inputs, like the head and wheel
 commands. All audio topics are RELIABLE, keep-last 50 for the audio.
@@ -328,24 +329,47 @@ Playback starts once 100 ms are held from the first non-silent chunk on (or that
 after the written audio ran out with nothing new. Nothing assumes a chunk size. An underrun is a chunk arriving after the audio written so far
 should have finished (more than 20 ms late); the end of a sound is not one.
 
-**Microphone.** Segway's speech SDK gives one beamformed stream (`Recognizer.startBeamFormingListen`),
-and while it runs the voice service does no wake-up. So the app streams only while
-`/loomo/mic/audio` or `/loomo/mic/audio_stamped` has a subscriber, and otherwise keeps the voice
-service in wake-up mode and publishes the wake word's direction. Switches run on one thread, in
-order, and a failed switch is retried every 2 s.
+**Microphone.** Segway's voice service records the raw array only for the system user
+(`IRecognizer.startMicArrayRecording`). A second, tiny app, the mic-array helper
+(`com.autom8ed.lr2.mic`, module `mic`), runs as the system user (`android:sharedUserId
+"android.uid.system"`), binds the voice service directly, records while a client is registered,
+and passes the raw buffers on over AIDL (`IMicArray`, `IMicArrayListener`). It only answers the
+bridge app's package. The bridge app binds it by explicit intent, decodes the buffers
+(`MicArrayDecoder`) and publishes them; it binds again every 2 s while the helper is missing or
+has died, and the helper binds the voice service again when that dies, and restarts a recording
+that stalls for 3 s.
 
-Not yet measured on the robot:
+The stream, as measured on the robot (2026-12-17): buffers of 9216 bytes, about 42 a second
+(386 kB/s). Little-endian 32-bit words, 6 per frame, 16 kHz. In each word byte 0 is `0x00`, the
+low nibble of byte 1 is the channel tag (0 to 5, in order) and bits 12 to 31 are a signed 20-bit
+sample. The first ~3700 words after a start are junk (zeros, `0x40`). The decoder locks after two
+whole frames with the tags in order, drops a partial frame and locks again whenever the order
+breaks (counted as a resync), and keeps the top 16 bits of each sample (`word >> 16`). In a room,
+channels 0 to 4 are live microphones (RMS ~12000 in 20-bit units; a loud clap clips at ±2^19);
+channel 5 is nearly silent (RMS ~67), probably a reference. Channel 3 looks like the centre
+microphone from the delays of claps, hence the mono default.
 
-- **The format.** The SDK does not report it. 16 kHz, 16-bit mono comes from its unused
-  `SAMPLE_RATE` and `BIT_RATE` constants; set `audio.mic.sample_rate` and `audio.mic.channels` if a
-  measurement says otherwise. While streaming, a line every 10 s gives the callback sizes and the
-  measured byte rate (`adb logcat -s Audio:*`):
-  `mic 10.0 s: 312 callbacks, 320000 bytes, sizes 1024..1024 bytes, 32000 B/s measured; configured 16000 Hz x 1 ch S16LE = 32000 B/s; ...`
-- **The wake angle.** `WakeupResult.getAngle()` is an int with no documented unit or zero. The app
-  takes it as degrees, 0 straight ahead, positive counter-clockwise seen from above (REP-103), and
-  publishes `sign * angle + offset` (`audio.mic.wake_angle_sign`, `audio.mic.wake_angle_offset_deg`).
-  Each wake word logs the raw angle under `Audio`.
-- Whether wake-up mode carries on after a wake word: the app arms it again 0.5 s after each one.
+Stamps: the helper passes the elapsed-realtime time it received each buffer; the app puts it on
+the Loomo's wall clock, subtracts the duration of the audio after each chunk's first sample, and
+converts it with the clock sync (see Time stamps). A gap in the helper's buffer sequence drops
+the partial chunks, so a chunk never spans a gap.
+
+**The helper's install.** Only an APK signed with the platform key installs as the system user.
+The Loomo's firmware is signed with AOSP's public platform test key (certificate SHA-256
+`c8a2e9bccf597c2fb6dc66bee293fc13f2fc47ec77bc6b2b0d52c11f51192ab8`). No key is in this
+repository: put `platform.pk8` and `platform.x509.pem` from AOSP's
+`build/make/target/product/security` in `~/.local/share/aosp-testkey/` (or pass
+`-PaospTestKeyDir=<dir>`), then
+
+```
+./gradlew :mic:platformSignRelease     # build/outputs/apk/release/mic-platform.apk
+adb install -r mic/build/outputs/apk/release/mic-platform.apk
+```
+
+The task signs with apksigner (v1 and v2) and fails if the result is not signed with that
+certificate. The helper rarely changes; the bridge app installs and rolls back on its own. Without
+the helper the app runs as before, minus the microphone (`loomo: Microphone` ERROR, "not
+installed").
 
 **Diagnostics.** Three more statuses on `/diagnostics`, each message with the reading and the
 threshold, for example `Underruns 3 in 10 s (WARN above 0)`:
@@ -353,7 +377,7 @@ threshold, for example `Underruns 3 in 10 s (WARN above 0)`:
 | Status | Levels |
 |---|---|
 | `loomo: Speaker` | ERROR for a refused format or an `AudioTrack` failure; WARN for underruns or dropped chunks in the last 10 s. Values: format, queue, counts |
-| `loomo: Microphone` | ERROR when the voice service is unbound or a mode switch failed; WARN when streaming below 90 % of the configured byte rate (judged over at least 2 s) |
+| `loomo: Microphone` | ERROR when the mic-array helper is not installed, not bound or refuses to register the app; WARN when the raw stream arrives below 90 % of 384 KB/s (judged over at least 2 s), or for resyncs, lost helper buffers or dropped partial chunks in the last 10 s. Values: helper state and its own report, rates, counts |
 | `loomo: Text to speech` | ERROR when the speech service is unbound; WARN for errors in the last 10 s |
 
 `StreamStats` adds an `audio speaker ...` and an `audio mic ...` line with the cumulative counts.
@@ -394,11 +418,8 @@ again after such an install, and check the `BridgeConfig` lines in logcat.
 | `audio.speaker.enabled` | `true` | play `/loomo/speaker/audio` (see Audio) |
 | `audio.speaker.silence_threshold` | `0` | a speaker chunk whose samples are all within this of zero is silence and pauses the speaker like no data; 0 to 32767 |
 | `audio.tts.enabled` | `true` | say `/loomo/speaker/say` with Segway's TTS |
-| `audio.mic.enabled` | `true` | publish the microphone and the wake word's direction |
-| `audio.mic.sample_rate` | `16000` | the beamformed stream's rate in Hz, 8000 to 48000. The SDK does not report it; the default is not measured |
-| `audio.mic.channels` | `1` | its channels, 1 to 8 |
-| `audio.mic.wake_angle_sign` | `1` | `1` or `-1`: the direction is `sign * angle + offset` degrees, counter-clockwise from straight ahead |
-| `audio.mic.wake_angle_offset_deg` | `0.0` | the offset, -360 to 360 |
+| `audio.mic.enabled` | `true` | publish the microphone array and its mono channel (needs the mic-array helper, see Audio) |
+| `audio.mic.mono_channel` | `3` | the array channel published on `/loomo/mic/audio`, 0 to 5 |
 
 ## Preservation
 The Loomo was discontinued at some point between 2019 and 2024. For now, the SDK documentation is still available [here](https://developer.segwayrobotics.com/developer/documents/segway-robots-sdk.html), and the SDK libraries can still be downloaded from the online Maven repositories.
