@@ -339,6 +339,19 @@ bridge app's package. The bridge app binds it by explicit intent, decodes the bu
 has died, and the helper binds the voice service again when that dies, and restarts a recording
 that stalls for 3 s.
 
+**Versions.** The two apps are installed together but versioned apart: the interface has a
+protocol version (`IMicArray.PROTOCOL_VERSION`, defined once in the AIDL both modules build
+from), and the apps' own versions do not matter. Right after binding, the bridge calls
+`protocolVersion()`, the interface's first method, which keeps the same transaction code in every
+version. It registers only when the helper answers the bridge's own number. Otherwise (another
+number, no such method, or an exception) it unbinds, reports the mismatch and asks again every
+30 s, or at once when the helper's package is installed, replaced or removed. Bump the protocol
+only for an incompatible change of the interface or the data format; new methods go at the end
+and need no bump. The helper's `versionCode` and `versionName` (now `1.0 (protocol 1)`) are its
+own and change by hand only when the helper changes, so most bridge releases leave the installed
+helper as it is. Every failure with the helper (missing, refused, mismatched or dead) stays in the
+microphone: the cameras, odometry, speaker and text to speech carry on.
+
 The stream, as measured on the robot (2026-12-17): buffers of 9216 bytes, about 42 a second
 (386 kB/s). Little-endian 32-bit words, 6 per frame, 16 kHz. In each word byte 0 is `0x00`, the
 low nibble of byte 1 is the channel tag (0 to 5, in order) and bits 12 to 31 are a signed 20-bit
@@ -367,9 +380,10 @@ adb install -r mic/build/outputs/apk/release/mic-platform.apk
 ```
 
 The task signs with apksigner (v1 and v2) and fails if the result is not signed with that
-certificate. The helper rarely changes; the bridge app installs and rolls back on its own. Without
-the helper the app runs as before, minus the microphone (`loomo: Microphone` ERROR, "not
-installed").
+certificate. CI builds and signs it the same way and attaches `loomo-mic-helper-<tag>.apk` to each
+release next to the bridge's APK; the two are deployed as one unit. Without the helper the app
+runs as before, minus the microphone (`loomo: Microphone` ERROR, `Mic helper not installed
+(com.autom8ed.lr2.mic)`).
 
 **Diagnostics.** Three more statuses on `/diagnostics`, each message with the reading and the
 threshold, for example `Underruns 3 in 10 s (WARN above 0)`:
@@ -377,7 +391,7 @@ threshold, for example `Underruns 3 in 10 s (WARN above 0)`:
 | Status | Levels |
 |---|---|
 | `loomo: Speaker` | ERROR for a refused format or an `AudioTrack` failure; WARN for underruns or dropped chunks in the last 10 s. Values: format, queue, counts |
-| `loomo: Microphone` | ERROR when the mic-array helper is not installed, not bound or refuses to register the app; WARN when the raw stream arrives below 90 % of 384 KB/s (judged over at least 2 s), or for resyncs, lost helper buffers or dropped partial chunks in the last 10 s. Values: helper state and its own report, rates, counts |
+| `loomo: Microphone` | ERROR when the mic-array helper is not installed, speaks another protocol (`Mic helper protocol 2, the bridge needs 1`), is not bound or refuses to register the app; WARN when the raw stream arrives below 90 % of 384 KB/s (judged over at least 2 s), or for resyncs, lost helper buffers or dropped partial chunks in the last 10 s. Values: helper state and its own report, `helper_installed`, `helper_protocol`, `bridge_protocol`, `helper_version_name`, rates, counts |
 | `loomo: Text to speech` | ERROR when the speech service is unbound; WARN for errors in the last 10 s |
 
 `StreamStats` adds an `audio speaker ...` and an `audio mic ...` line with the cumulative counts.
