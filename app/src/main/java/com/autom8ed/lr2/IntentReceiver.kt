@@ -7,34 +7,20 @@ import android.util.Log
 import com.segway.robot.sdk.base.action.RobotAction
 
 /**
- * Receives com.segway.robot.action.TO_ROBOT (sent when Loomo switches to robot mode or the
- * screen turns on) and brings the bridge's MainActivity back to the foreground.
+ * Shows the bridge again when the Loomo switches to robot mode (the Segway system broadcasts
+ * RobotAction.TransformEvent.ROBOT_MODE, declared in the manifest as TO_ROBOT).
  *
- * A BroadcastReceiver's Context is not an Activity, so startActivity() requires
- * FLAG_ACTIVITY_NEW_TASK. MainActivity uses the default (standard) launchMode, so
- * FLAG_ACTIVITY_REORDER_TO_FRONT is added to bring an already-running instance forward
- * instead of stacking a duplicate on top of it. Any failure is logged and swallowed so this
- * receiver can never take down the process.
+ * MainActivity is singleTask, so this resumes the running instance rather than starting a
+ * second one. A receiver has no activity of its own, so the intent needs FLAG_ACTIVITY_NEW_TASK.
+ * The intent may be null and startActivity may throw; neither must crash the app.
  */
 class IntentReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action != RobotAction.TransformEvent.ROBOT_MODE) {
-            return
-        }
-        try {
-            val activityIntent = Intent(context, MainActivity::class.java).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-                )
-            }
-            context.startActivity(activityIntent)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to bring MainActivity to front for ${intent.action}", e)
-        }
-    }
+        val action = intent?.action ?: return
+        if (action != RobotAction.TransformEvent.ROBOT_MODE) return
 
-    companion object {
-        private const val TAG = "IntentReceiver"
+        val show = Intent(context, MainActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { context.startActivity(show) }
+            .onFailure { Log.e("IntentReceiver", "Could not show MainActivity after $action", it) }
     }
 }

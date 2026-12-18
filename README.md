@@ -334,3 +334,16 @@ The Loomo was discontinued at some point between 2019 and 2024. For now, the SDK
 I'm partially working on this project as a preservation effort, since I have some concerns:
 - This SDK documentation could get pulled at anytime. I now have a backup, and can look into hosting solutions if the Segway site goes down.
 - The SDK libraries are hosted on JCenter, which has been [deprecated in read-only mode since 2021](https://developer.android.com/build/jcenter-migration). I have a backup of all the SDK libraries, and can re-host them if needed.
+## License
+The project's own code is licensed under the [MIT License](LICENSE).
+
+The third-party components in this repository are not covered by that license. They keep their own licenses:
+
+| Path | What | License |
+|---|---|---|
+| `deps/localmaven/com/segway/robot/` | Segway Loomo SDK libraries (`basesdk`, `basic-class`, `headsdk`, `sdkbase`, `sensorsdk`, `speech-sdk`, `support-lib`, `visionsdk`), a copy of the Maven artifacts | Apache License 2.0, as declared in each artifact's POM |
+| `app/src/main/java/com/autom8ed/lr2/Head.java`, `app/src/main/java/com/autom8ed/lr2/RobotHeadManager.java` | Copied from the Segway `headsdk` sources (`com.segway.robot.sdk.locomotion.head`) and modified: moved to this package and adapted for this app | Apache License 2.0 (from `headsdk`) |
+| `deps/rclandroid/rclandroid-release.aar` | Prebuilt [ros2_java](https://github.com/skalldri/ros2_java) for Android x86_64: ROS 2 client libraries and messages, Fast DDS, Fast CDR, the LLVM `libc++`, Google Benchmark, Apache Commons Lang | Apache License 2.0 (`libc++`: Apache 2.0 with LLVM exception) |
+| (inside the same AAR) | `spdlog`, `libyaml` | MIT |
+| `gradle/wrapper/`, `gradlew`, `gradlew.bat` | Gradle wrapper | Apache License 2.0 |
+| `app/src/main/res/mipmap-*/ic_launcher*.webp` | Android Studio default launcher icons | Apache License 2.0 |
