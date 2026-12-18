@@ -20,6 +20,9 @@ object AudioStatus {
     /** The window the counts are taken over, in seconds. */
     const val WINDOW_S = 10
 
+    /** The mic-array helper's package (the mic module). */
+    const val HELPER_PACKAGE = "com.autom8ed.lr2.mic"
+
     /** Below this share of the expected byte rate, a streaming microphone is WARN. */
     const val CAPTURE_WARN_FRACTION = 0.9
 
@@ -68,52 +71,72 @@ object AudioStatus {
         return Status(SPEAKER, OK, "$state; underruns 0 in $WINDOW_S s (WARN above 0)", values)
     }
 
-    enum class MicMode(val label: String) { OFF("off"), WAKEUP("wake-up"), STREAMING("streaming") }
+    /** Where the bridge stands with the mic-array helper (package com.autom8ed.lr2.mic). */
+    enum class HelperState(val label: String) {
+        NOT_INSTALLED("not installed"),
+        UNBOUND("not bound"),
+        BOUND("bound"),
+    }
 
     data class MicHealth(
-        val bound: Boolean,
-        val mode: MicMode,
-        /** The last failure to switch modes, or a wake-up error, while it lasts. */
+        val helper: HelperState,
+        /** The last failure to bind or register, while it lasts. */
         val error: String?,
-        val format: PcmFormat,
-        /** Bytes per second measured while streaming; null when not streaming. */
+        /** The helper's own report (IMicArray.status), when bound. */
+        val helperStatus: String?,
+        /** Raw bytes per second received from the helper over the last window; null before one. */
         val measuredBytesPerSecond: Double?,
         /** Seconds the measurement covers. */
         val spanS: Double,
-        val wakeups: Long,
+        /** Lost locks on the channel-tag sequence in the last [WINDOW_S] s. */
+        val resyncs: Long,
+        /** Helper buffers missing from the sequence in the last [WINDOW_S] s. */
+        val lostBuffers: Long,
+        /** Partial chunks dropped at a gap or a re-registration in the last [WINDOW_S] s. */
+        val droppedChunks: Long,
+        val monoChannel: Int,
     )
 
     fun microphone(h: MicHealth): Status {
-        val expected = h.format.bytesPerSecond
+        val expected = MicArrayDecoder.RAW_BYTES_PER_SECOND.toDouble()
         val values = ArrayList<Pair<String, String>>().apply {
-            add("bound" to h.bound.toString())
-            add("mode" to h.mode.label)
-            add("format" to h.format.toString() + " (configured, not measured)")
-            add("expected_bytes_per_s" to expected.toString())
+            add("helper" to h.helper.label)
+            if (h.helperStatus != null) add("helper_status" to h.helperStatus)
+            add("array_format" to MicArrayDecoder.FORMAT.toString())
+            add("mono_channel" to h.monoChannel.toString())
+            add("expected_raw_bytes_per_s" to MicArrayDecoder.RAW_BYTES_PER_SECOND.toString())
             if (h.measuredBytesPerSecond != null) {
-                add("measured_bytes_per_s" to String.format(Locale.ROOT, "%.0f", h.measuredBytesPerSecond))
+                add("measured_raw_bytes_per_s" to String.format(Locale.ROOT, "%.0f", h.measuredBytesPerSecond))
             }
-            add("wake_words" to h.wakeups.toString())
+            add("resyncs_${WINDOW_S}s" to h.resyncs.toString())
+            add("lost_buffers_${WINDOW_S}s" to h.lostBuffers.toString())
+            add("dropped_chunks_${WINDOW_S}s" to h.droppedChunks.toString())
         }
-        if (!h.bound) return Status(MICROPHONE, ERROR, "Not bound to Segway's voice service", values)
-        if (h.error != null) return Status(MICROPHONE, ERROR, h.error, values)
-        val threshold = "WARN below ${(CAPTURE_WARN_FRACTION * 100).toInt()} % of ${kbps(expected.toDouble())}"
-        if (h.mode == MicMode.STREAMING) {
-            val measured = h.measuredBytesPerSecond
-            if (measured == null || h.spanS < CAPTURE_MIN_SPAN_S) {
-                return Status(MICROPHONE, OK, "Streaming, capture rate not measured yet ($threshold)", values)
-            }
-            val level = if (measured < CAPTURE_WARN_FRACTION * expected) WARN else OK
-            return Status(MICROPHONE, level, "Streaming, capture ${kbps(measured)} ($threshold)", values)
-        }
-        if (h.mode == MicMode.WAKEUP) {
-            return Status(
-                MICROPHONE, OK,
-                "Wake-up mode, ${h.wakeups} wake words; streams while /loomo/mic/audio has a subscriber",
-                values
+        when (h.helper) {
+            HelperState.NOT_INSTALLED -> return Status(
+                MICROPHONE, ERROR, "Mic-array helper not installed (package ${HELPER_PACKAGE}; adb install mic-platform.apk)", values
             )
+            HelperState.UNBOUND -> return Status(
+                MICROPHONE, ERROR, "Not bound to the mic-array helper" + (h.error?.let { ": $it" } ?: ""), values
+            )
+            HelperState.BOUND -> Unit
         }
-        return Status(MICROPHONE, WARN, "Neither streaming nor in wake-up mode", values)
+        if (h.error != null) return Status(MICROPHONE, ERROR, h.error, values)
+        val rateThreshold = "WARN below ${(CAPTURE_WARN_FRACTION * 100).toInt()} % of ${kbps(expected)}"
+        val counts = "resyncs ${h.resyncs} in $WINDOW_S s (WARN above 0); " +
+            "lost buffers ${h.lostBuffers} in $WINDOW_S s (WARN above 0); " +
+            "dropped chunks ${h.droppedChunks} in $WINDOW_S s (WARN above 0)"
+        val measured = h.measuredBytesPerSecond
+        if (measured == null || h.spanS < CAPTURE_MIN_SPAN_S) {
+            return Status(MICROPHONE, OK, "Bound, capture rate not measured yet ($rateThreshold); $counts", values)
+        }
+        val problems = ArrayList<String>()
+        if (measured < CAPTURE_WARN_FRACTION * expected) problems += "Capture ${kbps(measured)} ($rateThreshold)"
+        if (h.resyncs > 0) problems += "Resyncs ${h.resyncs} in $WINDOW_S s (WARN above 0)"
+        if (h.lostBuffers > 0) problems += "Lost buffers ${h.lostBuffers} in $WINDOW_S s (WARN above 0)"
+        if (h.droppedChunks > 0) problems += "Dropped chunks ${h.droppedChunks} in $WINDOW_S s (WARN above 0)"
+        if (problems.isNotEmpty()) return Status(MICROPHONE, WARN, problems.joinToString("; "), values)
+        return Status(MICROPHONE, OK, "Streaming 6 channels, capture ${kbps(measured)} ($rateThreshold); $counts", values)
     }
 
     data class TtsHealth(

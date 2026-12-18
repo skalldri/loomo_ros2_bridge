@@ -1,7 +1,6 @@
 package com.autom8ed.lr2.audio
 
 import com.autom8ed.lr2.LoomoStatus
-import com.autom8ed.lr2.audio.AudioStatus.MicMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -55,50 +54,69 @@ class AudioStatusTest {
     }
 
     private val micStreaming = AudioStatus.MicHealth(
-        bound = true, mode = MicMode.STREAMING, error = null, format = PcmFormat.DEFAULT,
-        measuredBytesPerSecond = 32000.0, spanS = 10.0, wakeups = 0,
+        helper = AudioStatus.HelperState.BOUND, error = null, helperStatus = "recording",
+        measuredBytesPerSecond = 386000.0, spanS = 10.0, resyncs = 0, lostBuffers = 0, droppedChunks = 0,
+        monoChannel = 3,
     )
 
     @Test
     fun micStreamingAtTheExpectedRate() {
         val s = AudioStatus.microphone(micStreaming)
         assertEquals(LoomoStatus.OK, s.level)
-        assertEquals("Streaming, capture 32.0 KB/s (WARN below 90 % of 32.0 KB/s)", s.message)
+        assertEquals(
+            "Streaming 6 channels, capture 386.0 KB/s (WARN below 90 % of 384.0 KB/s); " +
+                "resyncs 0 in 10 s (WARN above 0); lost buffers 0 in 10 s (WARN above 0); " +
+                "dropped chunks 0 in 10 s (WARN above 0)",
+            s.message
+        )
+        assertTrue(s.values.contains("helper" to "bound"))
+        assertTrue(s.values.contains("mono_channel" to "3"))
     }
 
     @Test
     fun micStreamingSlowWarns() {
-        val s = AudioStatus.microphone(micStreaming.copy(measuredBytesPerSecond = 20100.0))
+        val s = AudioStatus.microphone(micStreaming.copy(measuredBytesPerSecond = 201000.0))
         assertEquals(LoomoStatus.WARN, s.level)
-        assertEquals("Streaming, capture 20.1 KB/s (WARN below 90 % of 32.0 KB/s)", s.message)
+        assertEquals("Capture 201.0 KB/s (WARN below 90 % of 384.0 KB/s)", s.message)
+    }
+
+    @Test
+    fun micResyncsLostAndDroppedWarn() {
+        val s = AudioStatus.microphone(micStreaming.copy(resyncs = 2, lostBuffers = 1, droppedChunks = 3))
+        assertEquals(LoomoStatus.WARN, s.level)
+        assertEquals(
+            "Resyncs 2 in 10 s (WARN above 0); Lost buffers 1 in 10 s (WARN above 0); " +
+                "Dropped chunks 3 in 10 s (WARN above 0)",
+            s.message
+        )
     }
 
     @Test
     fun micRateIsNotJudgedOnAShortSpan() {
         val s = AudioStatus.microphone(micStreaming.copy(measuredBytesPerSecond = 0.0, spanS = 1.0))
         assertEquals(LoomoStatus.OK, s.level)
-        assertTrue(s.message, s.message.startsWith("Streaming, capture rate not measured yet"))
+        assertTrue(s.message, s.message.startsWith("Bound, capture rate not measured yet (WARN below 90 % of 384.0 KB/s)"))
+    }
+
+    @Test
+    fun micHelperNotInstalledIsAnError() {
+        val s = AudioStatus.microphone(micStreaming.copy(helper = AudioStatus.HelperState.NOT_INSTALLED))
+        assertEquals(LoomoStatus.ERROR, s.level)
+        assertTrue(s.message, s.message.startsWith("Mic-array helper not installed"))
     }
 
     @Test
     fun micUnboundIsAnError() {
-        val s = AudioStatus.microphone(micStreaming.copy(bound = false))
+        val s = AudioStatus.microphone(micStreaming.copy(helper = AudioStatus.HelperState.UNBOUND, error = "bindService refused"))
         assertEquals(LoomoStatus.ERROR, s.level)
-        assertEquals("Not bound to Segway's voice service", s.message)
+        assertEquals("Not bound to the mic-array helper: bindService refused", s.message)
     }
 
     @Test
-    fun micSwitchFailureIsAnError() {
-        val s = AudioStatus.microphone(micStreaming.copy(mode = MicMode.OFF, error = "starting streaming failed: x"))
+    fun micRegisterFailureIsAnError() {
+        val s = AudioStatus.microphone(micStreaming.copy(error = "register refused: x"))
         assertEquals(LoomoStatus.ERROR, s.level)
-        assertEquals("starting streaming failed: x", s.message)
-    }
-
-    @Test
-    fun micWakeupMode() {
-        val s = AudioStatus.microphone(micStreaming.copy(mode = MicMode.WAKEUP, measuredBytesPerSecond = null, wakeups = 2))
-        assertEquals(LoomoStatus.OK, s.level)
-        assertTrue(s.message, s.message.startsWith("Wake-up mode, 2 wake words"))
+        assertEquals("register refused: x", s.message)
     }
 
     @Test

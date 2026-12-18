@@ -31,10 +31,8 @@ import java.util.concurrent.TimeUnit
 import com.autom8ed.lr2.vision.CameraInterface
 import com.autom8ed.lr2.vision.FrameStamp
 import com.autom8ed.lr2.audio.MicStream
-import com.autom8ed.lr2.audio.PcmFormat
 import com.autom8ed.lr2.audio.SdkTts
 import com.autom8ed.lr2.audio.SpeakerStream
-import com.autom8ed.lr2.audio.WakeDirection
 
 
 class MainActivity : ComponentActivity() {
@@ -351,9 +349,7 @@ class MainActivity : ComponentActivity() {
         }
         try {
             if (config.audioMic) {
-                val format = PcmFormat(config.micSampleRate, config.micChannels)
-                val wake = WakeDirection(config.wakeAngleSign, config.wakeAngleOffsetDeg)
-                MicStream(this, mNode, format, wake).also { m ->
+                MicStream(applicationContext, mNode, config.micMonoChannel).also { m ->
                     mMicStream = m
                     m.start()
                     mDiagnostics.addSource { m.statuses() }
