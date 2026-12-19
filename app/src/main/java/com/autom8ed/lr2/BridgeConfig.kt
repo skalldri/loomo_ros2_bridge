@@ -59,6 +59,9 @@ import java.util.Properties
  *  - `audio.speaker.silence_threshold`: a speaker chunk whose samples are all within this of
  *    zero is silence, which pauses the speaker like no data (default 0: only exact zeros;
  *    0..32767); see audio.SilenceDetector.
+ *  - `audio.speaker.volume`: the speaker volume set at start, 0.0..1.0 of Android's music stream
+ *    (default empty: the system volume is left alone); /loomo/speaker/volume changes it later. See
+ *    audio.SpeakerVolume.
  *  - `audio.tts.enabled`: say /loomo/speaker/say with Segway's text to speech (default true); see
  *    audio.SdkTts.
  *  - `audio.mic.enabled`: publish the microphone array and one channel of it as mono, from the
@@ -92,6 +95,7 @@ class BridgeConfig private constructor(private val values: Map<String, String>, 
 
     val audioSpeaker = bool("audio.speaker.enabled", true)
     val speakerSilenceThreshold = int("audio.speaker.silence_threshold", 0, min = 0, max = 32767)
+    val speakerVolume = optionalDouble("audio.speaker.volume", min = 0.0, max = 1.0)
     val audioTts = bool("audio.tts.enabled", true)
     val audioMic = bool("audio.mic.enabled", true)
     val micMonoChannel = int("audio.mic.mono_channel", 3, min = 0, max = 5)
@@ -145,13 +149,25 @@ class BridgeConfig private constructor(private val values: Map<String, String>, 
         return d
     }
 
+    /** Null when the key is absent or empty, or not a number in [min]..[max] (logged). */
+    private fun optionalDouble(key: String, min: Double, max: Double): Double? {
+        val v = values[key]?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val d = v.toDoubleOrNull()
+        if (d == null || d.isNaN() || d < min || d > max) {
+            Log.e(TAG, "$key=\"$v\" is not a number in $min..$max; ignored")
+            return null
+        }
+        return d
+    }
+
     fun log() {
         Log.i(TAG, "sources: $sources")
         Log.i(TAG, "streams: $depth $colour $fisheye")
         Log.i(TAG, "queue.depth=$queueDepth stats.tagFrameNum=$tagFrameNum stats.periodS=$statsPeriodS dds.priority=$ddsPriority clock.sync=$clockSync clock.server=$clockServer")
         Log.i(TAG, "odom.twist=${if (odomTwistPoseDiff) "pose_diff" else "sdk"} odom.twist_window_s=$odomTwistWindowS tf.odom=$tfOdom head.imu=$headImu")
         Log.i(TAG, "$tiltOffset")
-        Log.i(TAG, "audio.speaker.enabled=$audioSpeaker audio.speaker.silence_threshold=$speakerSilenceThreshold audio.tts.enabled=$audioTts audio.mic.enabled=$audioMic " +
+        Log.i(TAG, "audio.speaker.enabled=$audioSpeaker audio.speaker.silence_threshold=$speakerSilenceThreshold " +
+            "audio.speaker.volume=${speakerVolume ?: "(system)"} audio.tts.enabled=$audioTts audio.mic.enabled=$audioMic " +
             "audio.mic.mono_channel=$micMonoChannel")
         for (k in values.keys.sorted()) {
             if (k !in KNOWN_KEYS) Log.w(TAG, "unknown key \"$k\" ignored")
@@ -168,7 +184,7 @@ class BridgeConfig private constructor(private val values: Map<String, String>, 
             "queue.depth", "stats.tagFrameNum", "stats.periodS", "dds.priority",
             "clock.sync", "clock.server", "odom.twist", "odom.twist_window_s", "tf.odom", "head.imu",
             "tilt.roll_offset_deg", "tilt.pitch_offset_deg",
-            "audio.speaker.enabled", "audio.speaker.silence_threshold", "audio.tts.enabled", "audio.mic.enabled",
+            "audio.speaker.enabled", "audio.speaker.silence_threshold", "audio.speaker.volume", "audio.tts.enabled", "audio.mic.enabled",
             "audio.mic.mono_channel"
         )
 

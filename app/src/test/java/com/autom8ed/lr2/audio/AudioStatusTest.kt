@@ -13,6 +13,24 @@ class AudioStatusTest {
     )
 
     @Test
+    fun speakerReportsTheVolume() {
+        val s = AudioStatus.speaker(speakerOk.copy(volume = VolumeLevel.Reading(8, 15)))
+        assertEquals(LoomoStatus.OK, s.level)
+        assertTrue(s.values.contains("volume" to "0.53"))
+        assertTrue(s.values.contains("volume_index" to "8"))
+        assertTrue(s.values.contains("volume_max" to "15"))
+        assertTrue(s.values.contains("volume_stream" to "music"))
+        assertTrue(AudioStatus.speaker(speakerOk).values.none { it.first.startsWith("volume") })
+    }
+
+    @Test
+    fun speakerVolumeFailureIsWarn() {
+        val s = AudioStatus.speaker(speakerOk.copy(volumeError = "java.lang.SecurityException: no"))
+        assertEquals(LoomoStatus.WARN, s.level)
+        assertEquals("Volume not set: java.lang.SecurityException: no", s.message)
+    }
+
+    @Test
     fun speakerOkCarriesTheQueueAndThreshold() {
         val s = AudioStatus.speaker(speakerOk)
         assertEquals(LoomoStatus.OK, s.level)

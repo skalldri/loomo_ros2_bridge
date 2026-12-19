@@ -43,6 +43,12 @@ object AudioStatus {
         val underruns: Long,
         val droppedChunks: Long,
         val refusedChunks: Long,
+        /** The speaker volume read back from Android; null when not known. */
+        val volume: VolumeLevel.Reading? = null,
+        /** The stream the volume is read from (for the values). */
+        val volumeStream: String = "music",
+        /** The last failure to set the volume, while it lasts. */
+        val volumeError: String? = null,
     )
 
     fun speaker(h: SpeakerHealth): Status {
@@ -51,6 +57,7 @@ object AudioStatus {
             problems += ERROR to "Format refused: ${h.refused}; ${h.refusedChunks} chunks refused in $WINDOW_S s"
         }
         if (h.trackError != null) problems += ERROR to "AudioTrack failed: ${h.trackError}"
+        if (h.volumeError != null) problems += WARN to "Volume not set: ${h.volumeError}"
         if (h.underruns > 0) problems += WARN to "Underruns ${h.underruns} in $WINDOW_S s (WARN above 0)"
         if (h.droppedChunks > 0) {
             problems += WARN to "Dropped ${h.droppedChunks} chunks in $WINDOW_S s, queue full at ${h.capacityMs} ms (WARN above 0)"
@@ -63,6 +70,11 @@ object AudioStatus {
             "underruns_${WINDOW_S}s" to h.underruns.toString(),
             "dropped_chunks_${WINDOW_S}s" to h.droppedChunks.toString(),
             "refused_chunks_${WINDOW_S}s" to h.refusedChunks.toString(),
+        ) + if (h.volume == null) emptyList() else listOf(
+            "volume" to h.volume.fractionText(),
+            "volume_index" to h.volume.index.toString(),
+            "volume_max" to h.volume.max.toString(),
+            "volume_stream" to h.volumeStream,
         )
         if (problems.isNotEmpty()) {
             return Status(SPEAKER, problems.maxOf { it.first }, problems.joinToString("; ") { it.second }, values)

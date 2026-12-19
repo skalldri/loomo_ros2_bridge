@@ -33,6 +33,7 @@ import com.autom8ed.lr2.vision.FrameStamp
 import com.autom8ed.lr2.audio.MicStream
 import com.autom8ed.lr2.audio.SdkTts
 import com.autom8ed.lr2.audio.SpeakerStream
+import com.autom8ed.lr2.audio.SpeakerVolume
 
 
 class MainActivity : ComponentActivity() {
@@ -326,9 +327,16 @@ class MainActivity : ComponentActivity() {
     /** The speaker stream, text to speech and microphone, each unless disabled in BridgeConfig. */
     private fun startAudio(config: BridgeConfig) {
         // An audio failure must not take the app down with it (and the drive gate with it).
+        // The volume applies to the speaker stream and the TTS alike.
+        val volume = try {
+            if (config.audioSpeaker || config.audioTts) SpeakerVolume(this, mNode, config.speakerVolume) else null
+        } catch (t: Throwable) {
+            Log.e(TAG, "speaker volume start failed", t)
+            null
+        }
         try {
             if (config.audioSpeaker) {
-                SpeakerStream(mNode, config.speakerSilenceThreshold).also { s ->
+                SpeakerStream(mNode, config.speakerSilenceThreshold, volume).also { s ->
                     mSpeakerStream = s
                     mDiagnostics.addSource { s.statuses() }
                     mStatsReporter.registerExtra { s.statsLine() }

@@ -30,10 +30,12 @@ import java.util.concurrent.atomic.AtomicLong
  *    track is paused and flushed.
  * Nothing assumes a chunk size (audio_capture's are ~10 ms). See [PlaybackGate].
  *
+ * The volume is set on [SpeakerVolume.TOPIC] (see [SpeakerVolume]) and reported in this status.
+ *
  * Both topics are inputs of the app: they make the robot emit sound, and only the user or a node
  * acting for the user publishes them.
  */
-class SpeakerStream(node: RosNode, silenceThreshold: Int = 0) {
+class SpeakerStream(node: RosNode, silenceThreshold: Int = 0, private val mVolume: SpeakerVolume? = null) {
 
     private val mSilence = SilenceDetector(silenceThreshold)
 
@@ -300,6 +302,9 @@ class SpeakerStream(node: RosNode, silenceThreshold: Int = 0) {
                     underruns = mUnderrunWindow.update(now, mUnderruns.get()),
                     droppedChunks = mDroppedWindow.update(now, mDropped.get()),
                     refusedChunks = mRefusedWindow.update(now, mRefusedChunks.get()),
+                    volume = mVolume?.reading(),
+                    volumeStream = SpeakerVolume.STREAM_NAME,
+                    volumeError = mVolume?.error,
                 )
             )
         )

@@ -309,6 +309,7 @@ The old `/loomo/bark` topic is gone.
 | `/loomo/speaker/audio` | `audio_common_msgs/AudioData` | to the app | PCM, interleaved signed 16-bit little-endian, in chunks of any size |
 | `/loomo/speaker/audio_info` | `audio_common_msgs/AudioInfo` | to the app | The format. Only `coding_format` `wave` with `sample_format` `S16LE`, 8-48 kHz, mono or stereo plays; anything else is refused (its audio dropped and counted, `loomo: Speaker` ERROR). Without one the app assumes 16 kHz mono |
 | `/loomo/speaker/say` | `std_msgs/String` | to the app | Said with Segway's TTS (`Speaker.speak`); an empty string stops the speech |
+| `/loomo/speaker/volume` | `std_msgs/Float32` | to the app | The speaker volume, 0.0 to 1.0 of Android's music stream; values outside are clamped, NaN is ignored |
 | `/loomo/mic/array/audio` | `audio_common_msgs/AudioData` | from the app | The raw microphone array: 6 channels, interleaved S16LE in the array's channel order 0..5, 16 kHz, 512 frames per chunk (32 ms, 6 KB) |
 | `/loomo/mic/array/audio_info` | `audio_common_msgs/AudioInfo` | from the app | `wave`, `S16LE`, 6 channels, 16000 Hz, bitrate 1536000; every 5 s and transient local (depth 1) as `audio_capture` does |
 | `/loomo/mic/audio` | `audio_common_msgs/AudioData` | from the app | One channel of the array (`audio.mic.mono_channel`, default 3) as mono S16LE, 512 samples per chunk (32 ms at 16 kHz) |
@@ -316,7 +317,7 @@ The old `/loomo/bark` topic is gone.
 | `/loomo/mic/audio_info` | `audio_common_msgs/AudioInfo` | from the app | `wave`, `S16LE`, 1 channel, 16000 Hz; every 5 s and transient local (depth 1) |
 
 The `/loomo/speaker/*` topics make the robot emit sound: they are inputs, like the head and wheel
-commands. All audio topics are RELIABLE, keep-last 50 for the audio.
+commands. All audio topics are RELIABLE, keep-last 50 for the audio, keep-last 1 for the volume.
 
 **Speaker.** The subscription only queues the chunk. A writer thread feeds an `AudioTrack`
 (`MODE_STREAM`, `STREAM_MUSIC`, so Android mixes it with the TTS). The queue holds 500 ms; when it
@@ -328,6 +329,20 @@ Playback starts once 100 ms are held from the first non-silent chunk on (or that
 100 ms, so a short sound plays). The track is paused and flushed after 300 ms of silence, or 300 ms
 after the written audio ran out with nothing new. Nothing assumes a chunk size. An underrun is a chunk arriving after the audio written so far
 should have finished (more than 20 ms late); the end of a sound is not one.
+
+**Volume.** `/loomo/speaker/volume` sets Android's stream volume (`AudioManager.setStreamVolume`,
+no UI flag) to the fraction of `getStreamMaxVolume`, rounded half up (15 steps on stock Android
+5.1, so 0.5 is 8 of 15). It sets `STREAM_MUSIC`, which the speaker's `AudioTrack` plays on. Segway's
+TTS plays in Segway's own speech service; the speech SDK is only a binder client and does not say
+which stream that service uses, so `STREAM_MUSIC` is assumed for it too. `setStreamVolume` needs no
+permission for that stream. The volume holds until the next message or until something else on
+the robot changes it; `audio.speaker.volume` sets one at start (absent or empty leaves the system
+volume alone). The value is read back from Android every diagnostics tick into the `loomo: Speaker`
+status (`volume`, `volume_index`, `volume_max`, `volume_stream`); there is no separate state topic.
+No ROS standard covers a device volume: `audio_common_msgs` has only `AudioData`,
+`AudioDataStamped` and `AudioInfo`, none with a volume; `sound_play`'s `SoundRequest` carries a
+volume (0..1), but for one sound it plays itself, not for the device; no REP defines one. So the
+topic is a bare `std_msgs/Float32` with the same 0..1 scale as `SoundRequest`.
 
 **Microphone.** Segway's voice service records the raw array only for the system user
 (`IRecognizer.startMicArrayRecording`). A second, tiny app, the mic-array helper
@@ -390,7 +405,7 @@ threshold, for example `Underruns 3 in 10 s (WARN above 0)`:
 
 | Status | Levels |
 |---|---|
-| `loomo: Speaker` | ERROR for a refused format or an `AudioTrack` failure; WARN for underruns or dropped chunks in the last 10 s. Values: format, queue, counts |
+| `loomo: Speaker` | ERROR for a refused format or an `AudioTrack` failure; WARN for underruns or dropped chunks in the last 10 s, or when the volume could not be set. Values: format, queue, counts, the volume (`volume` 0..1, `volume_index` of `volume_max`, `volume_stream`) |
 | `loomo: Microphone` | ERROR when the mic-array helper is not installed, speaks another protocol (`Mic helper protocol 2, the bridge needs 1`), is not bound or refuses to register the app; WARN when the raw stream arrives below 90 % of 384 KB/s (judged over at least 2 s), or for resyncs, lost helper buffers or dropped partial chunks in the last 10 s. Values: helper state and its own report, `helper_installed`, `helper_protocol`, `bridge_protocol`, `helper_version_name`, rates, counts |
 | `loomo: Text to speech` | ERROR when the speech service is unbound; WARN for errors in the last 10 s |
 
@@ -431,6 +446,7 @@ again after such an install, and check the `BridgeConfig` lines in logcat.
 | `dds.priority` | `true` | load `assets/fastdds_profiles.xml`: TF, `/loomo/odom`, `/loomo/joint_states` and the two head topics get their own Fast DDS sender thread instead of queueing behind the raw images (#17), and the `/loomo/mic/*` topics another; `false` runs with Fast DDS defaults |
 | `audio.speaker.enabled` | `true` | play `/loomo/speaker/audio` (see Audio) |
 | `audio.speaker.silence_threshold` | `0` | a speaker chunk whose samples are all within this of zero is silence and pauses the speaker like no data; 0 to 32767 |
+| `audio.speaker.volume` | empty | the speaker volume set at start, 0.0 to 1.0 (see Volume); empty leaves the system volume alone |
 | `audio.tts.enabled` | `true` | say `/loomo/speaker/say` with Segway's TTS |
 | `audio.mic.enabled` | `true` | publish the microphone array and its mono channel (needs the mic-array helper, see Audio) |
 | `audio.mic.mono_channel` | `3` | the array channel published on `/loomo/mic/audio`, 0 to 5 |
