@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The mic-array helper. Runs as the system user, which Segway's voice service requires for
+     IRecognizer.startMicArrayRecording; installs only when signed with the platform key
+     (build.gradle.kts). No activity, no permissions: one bound service, which checks that its
+     caller is the bridge app (MicArrayService.checkCaller). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:sharedUserId="android.uid.system">
+    <!-- The Segway libraries (used only for the voice service's AIDL) ask for these; drop them. -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" tools:node="remove" />
+    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
+    <application
+        android:allowBackup="false"
+        android:label="Loomo mic array"
+        tools:replace="android:label,android:allowBackup">
+        <service
+            android:name=".MicArrayService"
+            android:exported="true" />
+    </application>
+</manifest>

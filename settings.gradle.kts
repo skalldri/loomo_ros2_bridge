@@ -25,4 +25,5 @@ dependencyResolutionManagement {
 
 rootProject.name = "Loomo ROS2 Bridge"
 include(":app")
+include(":mic")
  
