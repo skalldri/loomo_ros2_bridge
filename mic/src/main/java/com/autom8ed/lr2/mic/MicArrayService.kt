@@ -259,7 +259,16 @@ class MicArrayService : Service() {
         val r = recognizer ?: return
         try {
             lastDataNs = SystemClock.elapsedRealtimeNanos()
-            r.startMicArrayRecording(rawListener)
+            try {
+                r.startMicArrayRecording(rawListener)
+            } catch (e: IllegalStateException) {
+                // "There is a recording process at work!": the voice service still holds a
+                // recording whose listener died with an earlier helper process (killed, crashed,
+                // or uninstalled and reinstalled; measured 2026-12-18). Stop it, then start ours.
+                Log.w(TAG, "a stale array recording is running ($e); stopping it and starting again")
+                r.stopMicArrayRecording()
+                r.startMicArrayRecording(rawListener)
+            }
             recording = true
             state = "recording"
             Log.i(TAG, "array recording started")
