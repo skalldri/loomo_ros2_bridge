@@ -268,7 +268,8 @@ order. Near level it barely matters (0.08 degree of tilt at 10 degrees of pitch 
 
 Once a second (`LoomoDiagnostics.kt`), the app publishes:
 
-- `/diagnostics` (`diagnostic_msgs/DiagnosticArray`), the standard topic. It carries four statuses,
+- `/diagnostics` (`diagnostic_msgs/DiagnosticArray`), the standard topic. It carries four statuses
+  (and the three audio statuses, see Audio),
   all with `hardware_id` `loomo` and a name starting with `loomo: `, so an aggregator can group
   them. The levels are in `LoomoStatus.kt`.
 
@@ -293,6 +294,122 @@ Once a second (`LoomoDiagnostics.kt`), the app publishes:
 
 Messages are stamped on the Jetson's clock once the clock sync is ready, and with zero before. Unlike
 the sensor topics, they are published even when the sync is down. Nothing here commands the robot.
+
+### Audio
+
+The app plays audio from ROS on the Loomo's speaker, says text with Segway's text to speech, and
+publishes the raw microphone array (all the time) and one of its microphones as mono. Topic names and types follow ros-drivers
+[audio_common](https://github.com/ros-drivers/audio_common) (`audio_common_msgs`), so the stock
+`audio_capture` and `audio_play` nodes only need the namespace (`/loomo/speaker`, `/loomo/mic`).
+The code is in `app/src/main/java/com/autom8ed/lr2/audio/`; the logic is unit-tested on the JVM.
+The old `/loomo/bark` topic is gone.
+
+| Topic | Type | Direction | Meaning |
+|---|---|---|---|
+| `/loomo/speaker/audio` | `audio_common_msgs/AudioData` | to the app | PCM, interleaved signed 16-bit little-endian, in chunks of any size |
+| `/loomo/speaker/audio_info` | `audio_common_msgs/AudioInfo` | to the app | The format. Only `coding_format` `wave` with `sample_format` `S16LE`, 8-48 kHz, mono or stereo plays; anything else is refused (its audio dropped and counted, `loomo: Speaker` ERROR). Without one the app assumes 16 kHz mono |
+| `/loomo/speaker/say` | `std_msgs/String` | to the app | Said with Segway's TTS (`Speaker.speak`); an empty string stops the speech |
+| `/loomo/speaker/volume` | `std_msgs/Float32` | to the app | The speaker volume, 0.0 to 1.0 of Android's music stream; values outside are clamped, NaN is ignored |
+| `/loomo/mic/array/audio` | `audio_common_msgs/AudioData` | from the app | The raw microphone array: 6 channels, interleaved S16LE in the array's channel order 0..5, 16 kHz, 512 frames per chunk (32 ms, 6 KB) |
+| `/loomo/mic/array/audio_info` | `audio_common_msgs/AudioInfo` | from the app | `wave`, `S16LE`, 6 channels, 16000 Hz, bitrate 1536000; every 5 s and transient local (depth 1) as `audio_capture` does |
+| `/loomo/mic/audio` | `audio_common_msgs/AudioData` | from the app | One channel of the array (`audio.mic.mono_channel`, default 3) as mono S16LE, 512 samples per chunk (32 ms at 16 kHz) |
+| `/loomo/mic/audio_stamped` | `audio_common_msgs/AudioDataStamped` | from the app | The same chunks, `frame_id` `loomo_mic`, stamped with the capture time of the first sample on the Jetson's clock |
+| `/loomo/mic/audio_info` | `audio_common_msgs/AudioInfo` | from the app | `wave`, `S16LE`, 1 channel, 16000 Hz; every 5 s and transient local (depth 1) |
+
+The `/loomo/speaker/*` topics make the robot emit sound: they are inputs, like the head and wheel
+commands. All audio topics are RELIABLE, keep-last 50 for the audio, keep-last 1 for the volume.
+
+**Speaker.** The subscription only queues the chunk. A writer thread feeds an `AudioTrack`
+(`MODE_STREAM`, `STREAM_MUSIC`, so Android mixes it with the TTS). The queue holds 500 ms; when it
+overflows, the oldest audio is dropped and counted. Silence counts as no data: a chunk whose samples
+are all within `audio.speaker.silence_threshold` of zero (default 0, only exact zeros). This
+matters because `audio_capture` on an ALSA loopback publishes zeros all the time while nothing plays
+(~10 ms chunks, 320 bytes at 16 kHz mono). While paused, silent chunks are dropped, not queued.
+Playback starts once 100 ms are held from the first non-silent chunk on (or that chunk has waited
+100 ms, so a short sound plays). The track is paused and flushed after 300 ms of silence, or 300 ms
+after the written audio ran out with nothing new. Nothing assumes a chunk size. An underrun is a chunk arriving after the audio written so far
+should have finished (more than 20 ms late); the end of a sound is not one.
+
+**Volume.** `/loomo/speaker/volume` sets Android's stream volume (`AudioManager.setStreamVolume`,
+no UI flag) to the fraction of `getStreamMaxVolume`, rounded half up (15 steps on stock Android
+5.1, so 0.5 is 8 of 15). It sets `STREAM_MUSIC`, which the speaker's `AudioTrack` plays on. Segway's
+TTS plays in Segway's own speech service; the speech SDK is only a binder client and does not say
+which stream that service uses, so `STREAM_MUSIC` is assumed for it too. `setStreamVolume` needs no
+permission for that stream. The volume holds until the next message or until something else on
+the robot changes it; `audio.speaker.volume` sets one at start (absent or empty leaves the system
+volume alone). The value is read back from Android every diagnostics tick into the `loomo: Speaker`
+status (`volume`, `volume_index`, `volume_max`, `volume_stream`); there is no separate state topic.
+No ROS standard covers a device volume: `audio_common_msgs` has only `AudioData`,
+`AudioDataStamped` and `AudioInfo`, none with a volume; `sound_play`'s `SoundRequest` carries a
+volume (0..1), but for one sound it plays itself, not for the device; no REP defines one. So the
+topic is a bare `std_msgs/Float32` with the same 0..1 scale as `SoundRequest`.
+
+**Microphone.** Segway's voice service records the raw array only for the system user
+(`IRecognizer.startMicArrayRecording`). A second, tiny app, the mic-array helper
+(`com.autom8ed.lr2.mic`, module `mic`), runs as the system user (`android:sharedUserId
+"android.uid.system"`), binds the voice service directly, records while a client is registered,
+and passes the raw buffers on over AIDL (`IMicArray`, `IMicArrayListener`). It only answers the
+bridge app's package. The bridge app binds it by explicit intent, decodes the buffers
+(`MicArrayDecoder`) and publishes them; it binds again every 2 s while the helper is missing or
+has died, and the helper binds the voice service again when that dies, and restarts a recording
+that stalls for 3 s.
+
+**Versions.** The two apps are installed together but versioned apart: the interface has a
+protocol version (`IMicArray.PROTOCOL_VERSION`, defined once in the AIDL both modules build
+from), and the apps' own versions do not matter. Right after binding, the bridge calls
+`protocolVersion()`, the interface's first method, which keeps the same transaction code in every
+version. It registers only when the helper answers the bridge's own number. Otherwise (another
+number, no such method, or an exception) it unbinds, reports the mismatch and asks again every
+30 s, or at once when the helper's package is installed, replaced or removed. Bump the protocol
+only for an incompatible change of the interface or the data format; new methods go at the end
+and need no bump. The helper's `versionCode` and `versionName` (now `1.0 (protocol 1)`) are its
+own and change by hand only when the helper changes, so most bridge releases leave the installed
+helper as it is. Every failure with the helper (missing, refused, mismatched or dead) stays in the
+microphone: the cameras, odometry, speaker and text to speech carry on.
+
+The stream, as measured on the robot (2026-12-17): buffers of 9216 bytes, about 42 a second
+(386 kB/s). Little-endian 32-bit words, 6 per frame, 16 kHz. In each word byte 0 is `0x00`, the
+low nibble of byte 1 is the channel tag (0 to 5, in order) and bits 12 to 31 are a signed 20-bit
+sample. The first ~3700 words after a start are junk (zeros, `0x40`). The decoder locks after two
+whole frames with the tags in order, drops a partial frame and locks again whenever the order
+breaks (counted as a resync), and keeps the top 16 bits of each sample (`word >> 16`). In a room,
+channels 0 to 4 are live microphones (RMS ~12000 in 20-bit units; a loud clap clips at ±2^19);
+channel 5 is nearly silent (RMS ~67), probably a reference. Channel 3 looks like the centre
+microphone from the delays of claps, hence the mono default.
+
+Stamps: the helper passes the elapsed-realtime time it received each buffer; the app puts it on
+the Loomo's wall clock, subtracts the duration of the audio after each chunk's first sample, and
+converts it with the clock sync (see Time stamps). A gap in the helper's buffer sequence drops
+the partial chunks, so a chunk never spans a gap.
+
+**The helper's install.** Only an APK signed with the platform key installs as the system user.
+The Loomo's firmware is signed with AOSP's public platform test key (certificate SHA-256
+`c8a2e9bccf597c2fb6dc66bee293fc13f2fc47ec77bc6b2b0d52c11f51192ab8`). No key is in this
+repository: put `platform.pk8` and `platform.x509.pem` from AOSP's
+`build/make/target/product/security` in `~/.local/share/aosp-testkey/` (or pass
+`-PaospTestKeyDir=<dir>`), then
+
+```
+./gradlew :mic:platformSignRelease     # build/outputs/apk/release/mic-platform.apk
+adb install -r mic/build/outputs/apk/release/mic-platform.apk
+```
+
+The task signs with apksigner (v1 and v2) and fails if the result is not signed with that
+certificate. CI builds and signs it the same way and attaches `loomo-mic-helper-<tag>.apk` to each
+release next to the bridge's APK; the two are deployed as one unit. Without the helper the app
+runs as before, minus the microphone (`loomo: Microphone` ERROR, `Mic helper not installed
+(com.autom8ed.lr2.mic)`).
+
+**Diagnostics.** Three more statuses on `/diagnostics`, each message with the reading and the
+threshold, for example `Underruns 3 in 10 s (WARN above 0)`:
+
+| Status | Levels |
+|---|---|
+| `loomo: Speaker` | ERROR for a refused format or an `AudioTrack` failure; WARN for underruns or dropped chunks in the last 10 s, or when the volume could not be set. Values: format, queue, counts, the volume (`volume` 0..1, `volume_index` of `volume_max`, `volume_stream`) |
+| `loomo: Microphone` | ERROR when the mic-array helper is not installed, speaks another protocol (`Mic helper protocol 2, the bridge needs 1`), is not bound or refuses to register the app; WARN when the raw stream arrives below 90 % of 384 KB/s (judged over at least 2 s), or for resyncs, lost helper buffers or dropped partial chunks in the last 10 s. Values: helper state and its own report, `helper_installed`, `helper_protocol`, `bridge_protocol`, `helper_version_name`, rates, counts |
+| `loomo: Text to speech` | ERROR when the speech service is unbound; WARN for errors in the last 10 s |
+
+`StreamStats` adds an `audio speaker ...` and an `audio mic ...` line with the cumulative counts.
 
 ### Configuration
 
@@ -326,7 +443,13 @@ again after such an install, and check the `BridgeConfig` lines in logcat.
 | `tf.odom` | `false` | publish `loomo_odom -> base_odom` (the Pose2D odometry) on `/tf`. Off by default: an odometry filter on the ROS side fuses `/loomo/odom` and owns `base_odom`'s parent (a frame has only one). Set `true` when nothing else publishes it |
 | `tilt.roll_offset_deg` | `0.0` | the base's roll on a level floor, in degrees, ROS sign (positive right side down); subtracted from the roll in `base_odom -> base_link` so a level base reads 0 (see TF, odometry and joint states). -5 to 5 |
 | `tilt.pitch_offset_deg` | `0.0` | the same for the pitch (positive nose down) |
-| `dds.priority` | `true` | load `assets/fastdds_profiles.xml`: TF, `/loomo/odom`, `/loomo/joint_states` and the two head topics get their own Fast DDS sender thread instead of queueing behind the raw images (#17); `false` runs with Fast DDS defaults |
+| `dds.priority` | `true` | load `assets/fastdds_profiles.xml`: TF, `/loomo/odom`, `/loomo/joint_states` and the two head topics get their own Fast DDS sender thread instead of queueing behind the raw images (#17), and the `/loomo/mic/*` topics another; `false` runs with Fast DDS defaults |
+| `audio.speaker.enabled` | `true` | play `/loomo/speaker/audio` (see Audio) |
+| `audio.speaker.silence_threshold` | `0` | a speaker chunk whose samples are all within this of zero is silence and pauses the speaker like no data; 0 to 32767 |
+| `audio.speaker.volume` | empty | the speaker volume set at start, 0.0 to 1.0 (see Volume); empty leaves the system volume alone |
+| `audio.tts.enabled` | `true` | say `/loomo/speaker/say` with Segway's TTS |
+| `audio.mic.enabled` | `true` | publish the microphone array and its mono channel (needs the mic-array helper, see Audio) |
+| `audio.mic.mono_channel` | `3` | the array channel published on `/loomo/mic/audio`, 0 to 5 |
 
 ## Preservation
 The Loomo was discontinued at some point between 2019 and 2024. For now, the SDK documentation is still available [here](https://developer.segwayrobotics.com/developer/documents/segway-robots-sdk.html), and the SDK libraries can still be downloaded from the online Maven repositories.

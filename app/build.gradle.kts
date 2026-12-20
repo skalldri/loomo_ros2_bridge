@@ -38,6 +38,13 @@ android {
     }
     buildFeatures {
         compose = true
+        // The mic-array helper's interface (IMicArray), from the mic module's sources.
+        aidl = true
+    }
+    sourceSets {
+        getByName("main") {
+            aidl.srcDir("../mic/src/main/aidl")
+        }
     }
     composeOptions {
         kotlinCompilerExtensionVersion = "1.5.1"

@@ -1,7 +1,8 @@
-# Build the Loomo ROS2 Bridge APK. The ROS 2 Android bindings (rclandroid AAR) come from the
+# Build the Loomo ROS2 Bridge APK and the mic-array helper APK (module mic, signed with AOSP's
+# public platform test key, which the Loomo's firmware uses). The ROS 2 Android bindings (rclandroid AAR) come from the
 # latest skalldri/ros2_java GitHub Release (built by its "Android AAR" workflow); if no release
-# exists yet, the AAR committed in deps/ (Git LFS) is used. A push of a tag v* publishes the APK
-# as a Release asset so the robot's Jetson can fetch and install it without a PC.
+# exists yet, the AAR committed in deps/ (Git LFS) is used. A push of a tag v* publishes both APKs
+# as Release assets so the robot's Jetson can fetch and install them, as one unit, without a PC.
 name: APK
 
 on:
@@ -75,6 +76,31 @@ jobs:
       - name: Build debug APK
         run: ./gradlew --no-daemon assembleDebug
 
+      # AOSP's public platform test key, from AOSP's own repository; pinned by sha256 so a changed
+      # file fails the build. Not a secret, and never committed here.
+      - name: Fetch the AOSP platform test key
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/aosp-testkey"
+          mkdir -p "$dir"
+          base=https://android.googlesource.com/platform/build/+/refs/heads/main/target/product/security
+          for f in platform.pk8 platform.x509.pem; do
+            curl -fsSL --retry 3 "$base/$f?format=TEXT" | base64 -d > "$dir/$f"
+          done
+          (cd "$dir" && sha256sum -c - <<'SUMS'
+          1ad8ef556870edb70f69a9d3c112544c07de5162ba440d84d33f8bb0c5962875  platform.pk8
+          9837de028f460c35cc8d3fa45f14eecce30f6fbfe4b93d399aef1acb80c20d14  platform.x509.pem
+          SUMS
+          )
+          cert=$(openssl x509 -in "$dir/platform.x509.pem" -outform DER | sha256sum | cut -d' ' -f1)
+          echo "certificate SHA-256: $cert"
+          test "$cert" = c8a2e9bccf597c2fb6dc66bee293fc13f2fc47ec77bc6b2b0d52c11f51192ab8
+          echo "AOSP_TESTKEY_DIR=$dir" >> "$GITHUB_ENV"
+
+      # The task signs with apksigner and fails unless the APK carries the platform certificate.
+      - name: Build and sign the mic-array helper APK
+        run: ./gradlew --no-daemon :mic:platformSignRelease "-PaospTestKeyDir=$AOSP_TESTKEY_DIR"
+
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
@@ -82,16 +108,26 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
+      - name: Upload mic-array helper APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: loomo-mic-helper-apk
+          path: mic/build/outputs/apk/release/mic-platform.apk
+          if-no-files-found: error
+
       - name: Publish release asset (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk "loomo-ros2-bridge-${GITHUB_REF_NAME}-debug.apk"
+          set -euo pipefail
+          app="loomo-ros2-bridge-${GITHUB_REF_NAME}-debug.apk"
+          mic="loomo-mic-helper-${GITHUB_REF_NAME}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$app"
+          cp mic/build/outputs/apk/release/mic-platform.apk "$mic"
           gh release create "${GITHUB_REF_NAME}" \
             --repo "${GITHUB_REPOSITORY}" \
             --title "Loomo ROS2 Bridge ${GITHUB_REF_NAME}" \
-            --notes "Debug APK built by GitHub Actions run ${GITHUB_RUN_ID}. Install from the Jetson with loomo_jetson_config's deploy-loomo-app.sh." \
-            "loomo-ros2-bridge-${GITHUB_REF_NAME}-debug.apk" || \
-          gh release upload "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --clobber \
-            "loomo-ros2-bridge-${GITHUB_REF_NAME}-debug.apk"
+            --notes "Built by GitHub Actions run ${GITHUB_RUN_ID}: the bridge's debug APK and the mic-array helper (signed with AOSP's platform test key). Install both together; the bridge checks the helper's protocol version." \
+            "$app" "$mic" || \
+          gh release upload "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --clobber "$app" "$mic"

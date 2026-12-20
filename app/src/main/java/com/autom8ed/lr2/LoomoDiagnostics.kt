@@ -17,7 +17,7 @@ import org.ros2.rcljava.publisher.Publisher
  * Publishes the Loomo's health once a second. It only reads: nothing here commands the robot.
  *  - [TOPIC_DIAGNOSTICS] (diagnostic_msgs/DiagnosticArray), the standard topic, with four
  *    statuses built by [LoomoStatus]: the base's battery, the head's battery, the base's state
- *    and the app's own health.
+ *    and the app's own health; plus the statuses of other modules added with [addSource] (audio).
  *  - [TOPIC_BATTERY] (sensor_msgs/BatteryState): the charge. The SDK gives nothing else (no
  *    voltage, current, temperature or charging state), so those fields are NaN or unknown.
  *  - [TOPIC_HEAD_BATTERY] (sensor_msgs/BatteryState): the head's own Li-ion cell, from Android
@@ -66,6 +66,14 @@ class LoomoDiagnostics(
     @Volatile private var mRunning = false
     private var mThread: Thread? = null
     private var mFailures = 0L
+
+    // More statuses from other modules (the audio streams), read on every tick.
+    private val mSources = java.util.concurrent.CopyOnWriteArrayList<() -> List<LoomoStatus.Status>>()
+
+    /** Adds statuses built by [source] to every /diagnostics message. */
+    fun addSource(source: () -> List<LoomoStatus.Status>) {
+        mSources.add(source)
+    }
 
     fun start() {
         if (mRunning) return
@@ -146,10 +154,23 @@ class LoomoDiagnostics(
                     version = mVersion,
                 )
             ),
-        )
+        ) + extraStatuses()
         publishDiagnostics(statuses)
         publishBattery(percent)
         publishHeadBattery(head)
+    }
+
+    private fun extraStatuses(): List<LoomoStatus.Status> {
+        val out = ArrayList<LoomoStatus.Status>()
+        for (source in mSources) {
+            try {
+                out += source()
+            } catch (t: Throwable) {
+                val n = ++mFailures
+                if (n == 1L || n % 600 == 0L) Log.e(TAG, "a diagnostics source failed ($n so far)", t)
+            }
+        }
+        return out
     }
 
     /** The head's own battery: Android's sticky ACTION_BATTERY_CHANGED (no receiver is kept). */
