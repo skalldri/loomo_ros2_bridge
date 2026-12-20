@@ -30,11 +30,14 @@ import java.util.concurrent.atomic.AtomicLong
  * (com.autom8ed.lr2.mic, the `mic` module), which records it as the system user through
  * Segway's voice service and passes the raw buffers on. Topics, in the layout of ros-drivers
  * audio_common's `audio_capture` with `format:=wave`:
- *  - [TOPIC_ARRAY_AUDIO] (audio_common_msgs/AudioData): all 6 channels, interleaved S16LE in tag
- *    order 0..5, and [TOPIC_ARRAY_INFO] (audio_common_msgs/AudioInfo) with that format;
- *  - [TOPIC_AUDIO] (AudioData) and [TOPIC_AUDIO_STAMPED] (audio_common_msgs/AudioDataStamped,
- *    frame [FRAME_ID], stamped with the capture time of the chunk's first sample on the Jetson's
- *    clock): one channel, [monoChannel], as mono S16LE; [TOPIC_INFO] gives its format.
+ *  - [TOPIC_ARRAY_AUDIO] (audio_common_msgs/AudioData) and [TOPIC_ARRAY_AUDIO_STAMPED]
+ *    (audio_common_msgs/AudioDataStamped): all 6 channels, interleaved S16LE in tag order 0..5,
+ *    and [TOPIC_ARRAY_INFO] (audio_common_msgs/AudioInfo) with that format;
+ *  - [TOPIC_AUDIO] (AudioData) and [TOPIC_AUDIO_STAMPED] (AudioDataStamped): one channel,
+ *    [monoChannel], as mono S16LE; [TOPIC_INFO] gives its format.
+ * Both stamped topics use frame [FRAME_ID] and the capture time of the chunk's first sample on the
+ * Jetson's clock. The array and mono chunkers get the same frames, so a mono chunk and the array
+ * chunk with the same samples carry the same stamp.
  * Every chunk holds [CHUNK_FRAMES] frames (32 ms); the AudioInfo topics repeat every
  * [INFO_PERIOD_MS] ms, transient local.
  *
@@ -105,6 +108,7 @@ class MicStream(
     private lateinit var mArrayInfoPublisher: Publisher<audio_common_msgs.msg.AudioInfo>
     private lateinit var mAudioPublisher: Publisher<audio_common_msgs.msg.AudioData>
     private lateinit var mStampedPublisher: Publisher<audio_common_msgs.msg.AudioDataStamped>
+    private lateinit var mArrayStampedPublisher: Publisher<audio_common_msgs.msg.AudioDataStamped>
     private lateinit var mInfoPublisher: Publisher<audio_common_msgs.msg.AudioInfo>
 
     private val mListener = object : IMicArrayListener.Stub() {
@@ -147,6 +151,9 @@ class MicStream(
         mArrayPublisher = node.node.createPublisher(
             audio_common_msgs.msg.AudioData::class.java, TOPIC_ARRAY_AUDIO, reliableKeepLast(AUDIO_HISTORY)
         )
+        mArrayStampedPublisher = node.node.createPublisher(
+            audio_common_msgs.msg.AudioDataStamped::class.java, TOPIC_ARRAY_AUDIO_STAMPED, reliableKeepLast(AUDIO_HISTORY)
+        )
         mArrayInfoPublisher = node.node.createPublisher(audio_common_msgs.msg.AudioInfo::class.java, TOPIC_ARRAY_INFO, infoQos())
         mAudioPublisher = node.node.createPublisher(
             audio_common_msgs.msg.AudioData::class.java, TOPIC_AUDIO, reliableKeepLast(AUDIO_HISTORY)
@@ -162,7 +169,8 @@ class MicStream(
         mExecutor.scheduleAtFixedRate({ guard { logWindow() } }, LOG_PERIOD_MS, LOG_PERIOD_MS, TimeUnit.MILLISECONDS)
         registerPackageReceiver()
         mExecutor.scheduleWithFixedDelay({ guard { connect() } }, 0, RETRY_MS, TimeUnit.MILLISECONDS)
-        Log.i(TAG, "microphone array: ${MicArrayDecoder.FORMAT} on $TOPIC_ARRAY_AUDIO, channel $monoChannel as " +
+        Log.i(TAG, "microphone array: ${MicArrayDecoder.FORMAT} on $TOPIC_ARRAY_AUDIO and " +
+            "$TOPIC_ARRAY_AUDIO_STAMPED, channel $monoChannel as " +
             "$MONO_FORMAT on $TOPIC_AUDIO and $TOPIC_AUDIO_STAMPED, chunks of $CHUNK_FRAMES frames, " +
             "from the helper $HELPER_PACKAGE, protocol ${MicProtocol.BRIDGE}")
     }
@@ -378,6 +386,8 @@ class MicStream(
             if (frames.isEmpty()) return
             for (c in mArrayChunker.push(frames, frames.size, arrivalUs)) {
                 mArrayPublisher.publish(audio_common_msgs.msg.AudioData().setData(c.data))
+                // Unsynced drops are counted once, for the mono chunks below.
+                if (TimeSync.isReady()) mArrayStampedPublisher.publish(stamped(c))
             }
             val mono = MicArrayDecoder.channel(frames, monoChannel)
             for (c in mMonoChunker.push(mono, mono.size, arrivalUs)) {
@@ -388,13 +398,16 @@ class MicStream(
                     TimeSync.dropUnsynced()
                     continue
                 }
-                val msg = audio_common_msgs.msg.AudioDataStamped()
-                msg.header.frameId = FRAME_ID
-                TimeSync.toJetson(msg.header.stamp, c.firstSampleUs)
-                msg.audio.data = c.data
-                mStampedPublisher.publish(msg)
+                mStampedPublisher.publish(stamped(c))
             }
         }
+    }
+
+    /** [c] in frame [FRAME_ID], stamped with its first sample's capture time on the Jetson's clock. */
+    private fun stamped(c: Rechunker.Chunk) = audio_common_msgs.msg.AudioDataStamped().also { msg ->
+        msg.header.frameId = FRAME_ID
+        TimeSync.toJetson(msg.header.stamp, c.firstSampleUs)
+        msg.audio.data = c.data
     }
 
     // ---- Executor thread. ----
@@ -470,6 +483,7 @@ class MicStream(
         const val HELPER_PACKAGE = AudioStatus.HELPER_PACKAGE
         const val HELPER_SERVICE = "com.autom8ed.lr2.mic.MicArrayService"
         const val TOPIC_ARRAY_AUDIO = "/loomo/mic/array/audio"
+        const val TOPIC_ARRAY_AUDIO_STAMPED = "/loomo/mic/array/audio_stamped"
         const val TOPIC_ARRAY_INFO = "/loomo/mic/array/audio_info"
         const val TOPIC_AUDIO = "/loomo/mic/audio"
         const val TOPIC_AUDIO_STAMPED = "/loomo/mic/audio_stamped"
