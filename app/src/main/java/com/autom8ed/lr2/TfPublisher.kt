@@ -66,6 +66,8 @@ class TfPublisher(ctx: Context, node: RosNode, mSensorInterface: SensorInterface
     private val mHeadImu: HeadImuPublisher? = if (config.headImu) HeadImuPublisher(node) else null
     // The base tilt's constant error (BridgeConfig tilt.roll_offset_deg, tilt.pitch_offset_deg).
     private val mTiltOffset: TiltOffset = config.tiltOffset
+    // Tilt-calibration logging (BridgeConfig tilt.log), or null when off.
+    private val mTiltLog: TiltCalibrationLogger? = if (config.tiltLog) TiltCalibrationLogger(ctx, node, config) else null
     @Volatile private var mTwistFallbacks = 0L
     @Volatile private var mJointStateSkips = 0L
 
@@ -106,7 +108,8 @@ class TfPublisher(ctx: Context, node: RosNode, mSensorInterface: SensorInterface
             " odom_tf=$mPublishOdomTf" +
             " base_ticks=$mBaseTicks skipped=$mBaseTicksSkipped" +
             " joint_state_skips=$mJointStateSkips" +
-            " " + (mHeadImu?.statsLine() ?: "head_imu=off")
+            " " + (mHeadImu?.statsLine() ?: "head_imu=off") +
+            " " + (mTiltLog?.statsLine() ?: "tilt_log=off")
 
     /** Requests a TF/odometry capture for a frame taken at [timestampUs]. Never blocks. */
     fun indicateTfNeededAtTime(timestampUs: Long) {
@@ -496,6 +499,7 @@ class TfPublisher(ctx: Context, node: RosNode, mSensorInterface: SensorInterface
         val baseImuData = sensorData[1]
 
         val transforms = ArrayList<TransformStamped>(5)
+        val pose2D: Pose2D = mSensor.sensorDataToPose2D(pose2DData)
 
         // Base IMU: platform tilt plus the range sensors' mounts, which are stamped with it.
         if (mBaseImuGate.isNew(baseImuData.timestamp)) {
@@ -504,10 +508,13 @@ class TfPublisher(ctx: Context, node: RosNode, mSensorInterface: SensorInterface
             transforms.add(getIrLeftTransform(stamp))
             transforms.add(getIrRightTransform(stamp))
             transforms.add(getBaseOdomTransform(baseImuData, stamp))
+            mTiltLog?.onBaseImu(
+                baseImuData.floatData[0], baseImuData.floatData[1], baseImuData.timestamp, stamp,
+                pose2D.x.toDouble(), pose2D.y.toDouble(), pose2D.theta.toDouble()
+            )
         }
 
         // Pose2D: loomo_odom -> base_odom (only with tf.odom=true) and /loomo/odom.
-        val pose2D: Pose2D = mSensor.sensorDataToPose2D(pose2DData)
         val poseStamp: builtin_interfaces.msg.Time? =
             if (mPose2DGate.isNew(pose2D.timestamp)) jetsonStamp(pose2D.timestamp, TimeSync.POSE_2D) else null
         if (poseStamp != null && mPublishOdomTf) {

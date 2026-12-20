@@ -54,6 +54,12 @@ import java.util.Properties
  *    pitch, in degrees with the ROS signs, subtracted before base_odom -> base_link is published,
  *    so a level base reads 0 (default 0, -5..5). Set them to what the app reads on a level floor;
  *    see TiltOffset.
+ *  - `tilt.log`: tilt-calibration logging (default false): publish /loomo/tilt/raw (the base's
+ *    roll and pitch without the offsets above) and average the tilt in sessions while the robot
+ *    balances in place, appending each to tilt_sessions.jsonl; see TiltCalibrationLogger.
+ *  - `tilt.log_settle_s`: seconds the robot must stay in place before a session starts averaging
+ *    (default 10, 1..600).
+ *  - `tilt.log_window_s`: seconds each session averages (default 60, 5..3600).
  *  - `audio.speaker.enabled`: play /loomo/speaker/audio on the speaker (default true); see
  *    audio.SpeakerStream.
  *  - `audio.speaker.silence_threshold`: a speaker chunk whose samples are all within this of
@@ -94,6 +100,9 @@ class BridgeConfig private constructor(private val values: Map<String, String>, 
         rollDeg = double("tilt.roll_offset_deg", 0.0, min = -TiltOffset.MAX_DEG, max = TiltOffset.MAX_DEG),
         pitchDeg = double("tilt.pitch_offset_deg", 0.0, min = -TiltOffset.MAX_DEG, max = TiltOffset.MAX_DEG)
     )
+    val tiltLog = bool("tilt.log", false)
+    val tiltLogSettleS = double("tilt.log_settle_s", 10.0, min = 1.0, max = 600.0)
+    val tiltLogWindowS = double("tilt.log_window_s", 60.0, min = 5.0, max = 3600.0)
 
     val audioSpeaker = bool("audio.speaker.enabled", true)
     val speakerSilenceThreshold = int("audio.speaker.silence_threshold", 0, min = 0, max = 32767)
@@ -172,6 +181,7 @@ class BridgeConfig private constructor(private val values: Map<String, String>, 
         Log.i(TAG, "audio.speaker.enabled=$audioSpeaker audio.speaker.silence_threshold=$speakerSilenceThreshold " +
             "audio.speaker.volume=${speakerVolume ?: "(system)"} audio.tts.enabled=$audioTts audio.mic.enabled=$audioMic " +
             "audio.mic.mono_channel=$micMonoChannel audio.mic.aec=$micAec")
+        Log.i(TAG, "tilt.log=$tiltLog tilt.log_settle_s=$tiltLogSettleS tilt.log_window_s=$tiltLogWindowS")
         for (k in values.keys.sorted()) {
             if (k !in KNOWN_KEYS) Log.w(TAG, "unknown key \"$k\" ignored")
         }
@@ -187,6 +197,7 @@ class BridgeConfig private constructor(private val values: Map<String, String>, 
             "queue.depth", "stats.tagFrameNum", "stats.periodS", "dds.priority",
             "clock.sync", "clock.server", "odom.twist", "odom.twist_window_s", "tf.odom", "head.imu",
             "tilt.roll_offset_deg", "tilt.pitch_offset_deg",
+            "tilt.log", "tilt.log_settle_s", "tilt.log_window_s",
             "audio.speaker.enabled", "audio.speaker.silence_threshold", "audio.speaker.volume", "audio.tts.enabled", "audio.mic.enabled",
             "audio.mic.mono_channel", "audio.mic.aec"
         )
