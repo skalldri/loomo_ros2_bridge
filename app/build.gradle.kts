@@ -6,6 +6,8 @@ plugins {
 android {
     namespace = "com.autom8ed.lr2"
     compileSdk = 34
+    // Builds libloomo_aec.so (src/main/cpp: the echo canceller); needs meson and ninja on PATH.
+    ndkVersion = "27.1.12297006"
 
     defaultConfig {
         applicationId = "com.autom8ed.lr2"
@@ -17,6 +19,13 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
+        }
+        externalNativeBuild {
+            cmake {
+                // The Loomo is x86_64 (Atom x7-Z8750), as are the ROS 2 libraries from the AAR.
+                abiFilters += "x86_64"
+                arguments += "-DANDROID_STL=c++_static"
+            }
         }
     }
 
@@ -44,6 +53,12 @@ android {
     sourceSets {
         getByName("main") {
             aidl.srcDir("../mic/src/main/aidl")
+        }
+    }
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
         }
     }
     composeOptions {

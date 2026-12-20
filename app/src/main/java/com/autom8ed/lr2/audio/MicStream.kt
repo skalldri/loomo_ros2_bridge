@@ -8,7 +8,9 @@ import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.DeadObjectException
+import android.os.Debug
 import android.os.IBinder
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import com.autom8ed.lr2.LoomoStatus
@@ -21,7 +23,10 @@ import com.autom8ed.lr2.vision.reliableKeepLast
 import org.ros2.rcljava.publisher.Publisher
 import org.ros2.rcljava.qos.policies.Durability
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
@@ -34,10 +39,22 @@ import java.util.concurrent.atomic.AtomicLong
  *    (audio_common_msgs/AudioDataStamped): all 6 channels, interleaved S16LE in tag order 0..5,
  *    and [TOPIC_ARRAY_INFO] (audio_common_msgs/AudioInfo) with that format;
  *  - [TOPIC_AUDIO] (AudioData) and [TOPIC_AUDIO_STAMPED] (AudioDataStamped): one channel,
- *    [monoChannel], as mono S16LE; [TOPIC_INFO] gives its format.
- * Both stamped topics use frame [FRAME_ID] and the capture time of the chunk's first sample on the
+ *    [monoChannel], as mono S16LE; [TOPIC_INFO] gives its format;
+ *  - with [aec] on: [TOPIC_CLEAN_AUDIO] (AudioData) and [TOPIC_CLEAN_AUDIO_STAMPED]
+ *    (AudioDataStamped): the five microphones after acoustic echo cancellation, 5 channels
+ *    interleaved S16LE in the order array ch0, ch1, ch2, ch3, ch4, with the speaker's echo
+ *    (array ch5, the reference) removed by WebRTC's AEC3 ([EchoCanceller], [AecFramer]);
+ *    [TOPIC_CLEAN_INFO] gives its format.
+ * The stamped topics use frame [FRAME_ID] and the capture time of the chunk's first sample on the
  * Jetson's clock. The array and mono chunkers get the same frames, so a mono chunk and the array
- * chunk with the same samples carry the same stamp.
+ * chunk with the same samples carry the same stamp. A clean chunk holds the same instants as the
+ * array chunk it came from and carries that chunk's stamp, unchanged; it is published one chunk
+ * (32 ms) after it, the canceller's fixed framing delay.
+ *
+ * The canceller runs on a thread of its own ("mic-aec"), never on the binder thread. If its
+ * library does not load or it refuses the format, the clean topics are not created, the raw
+ * topics carry on, and the `loomo: Microphone` status says why (WARN). If it falls
+ * [AEC_QUEUE] chunks behind, new chunks are dropped (counted) and it starts afresh.
  * Every chunk holds [CHUNK_FRAMES] frames (32 ms); the AudioInfo topics repeat every
  * [INFO_PERIOD_MS] ms, transient local.
  *
@@ -59,6 +76,8 @@ class MicStream(
     private val ctx: Context,
     private val node: RosNode,
     val monoChannel: Int,
+    /** Publish the echo-cancelled microphones (config `audio.mic.aec`). */
+    val aec: Boolean = true,
 ) {
     init {
         require(monoChannel in 0 until MicArrayDecoder.CHANNELS) {
@@ -111,6 +130,35 @@ class MicStream(
     private lateinit var mArrayStampedPublisher: Publisher<audio_common_msgs.msg.AudioDataStamped>
     private lateinit var mInfoPublisher: Publisher<audio_common_msgs.msg.AudioInfo>
 
+    // ---- The echo canceller. ----
+    /** Its own thread; a bounded queue, so a slow canceller drops chunks instead of piling up. */
+    private val mAecExecutor = ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(AEC_QUEUE)) { r ->
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            r.run()
+        }, "mic-aec").apply { isDaemon = true }
+    }
+    /** Null while the canceller is off or unavailable. Set in start(), used on the mic-aec thread. */
+    @Volatile private var mCanceller: EchoCanceller? = null
+    @Volatile private var mFramer: AecFramer<Long>? = null
+    /** Why the canceller is not running though asked for; null when it runs or is off. */
+    @Volatile private var mAecUnavailable: String? = null
+    /** Listener thread, under mLock: the next chunk sent to the canceller must reset it first. */
+    private var mAecGap = false
+    private val mAecMeter = ProcessingMeter()
+    @Volatile private var mLastAecWindow: ProcessingMeter.Window? = null
+    private val mAecChunks = AtomicLong()
+    private val mAecDropped = AtomicLong()
+    @Volatile private var mAecErrors = 0L
+    @Volatile private var mAecStats: EchoCanceller.Stats? = null
+    private val mAecErrorWindow = WindowCounter(AudioStatus.WINDOW_S * NS_PER_S)
+    private val mAecDroppedWindow = WindowCounter(AudioStatus.WINDOW_S * NS_PER_S)
+    /** The thread's CPU time if Android gives it, else wall time. */
+    private val mUseThreadCpu = Debug.threadCpuTimeNanos() >= 0
+    private lateinit var mCleanPublisher: Publisher<audio_common_msgs.msg.AudioData>
+    private lateinit var mCleanStampedPublisher: Publisher<audio_common_msgs.msg.AudioDataStamped>
+    private lateinit var mCleanInfoPublisher: Publisher<audio_common_msgs.msg.AudioInfo>
+
     private val mListener = object : IMicArrayListener.Stub() {
         override fun onRawFrames(data: ByteArray?, length: Int, elapsedRealtimeNanos: Long, sequence: Long) {
             if (data == null || !mRunning) return
@@ -162,8 +210,10 @@ class MicStream(
             audio_common_msgs.msg.AudioDataStamped::class.java, TOPIC_AUDIO_STAMPED, reliableKeepLast(AUDIO_HISTORY)
         )
         mInfoPublisher = node.node.createPublisher(audio_common_msgs.msg.AudioInfo::class.java, TOPIC_INFO, infoQos())
+        if (aec) startCanceller()
         mRunning = true
         mMeter.reset(System.nanoTime())
+        mAecMeter.reset(System.nanoTime())
 
         mExecutor.scheduleAtFixedRate({ guard { publishInfo() } }, 0, INFO_PERIOD_MS, TimeUnit.MILLISECONDS)
         mExecutor.scheduleAtFixedRate({ guard { logWindow() } }, LOG_PERIOD_MS, LOG_PERIOD_MS, TimeUnit.MILLISECONDS)
@@ -172,7 +222,35 @@ class MicStream(
         Log.i(TAG, "microphone array: ${MicArrayDecoder.FORMAT} on $TOPIC_ARRAY_AUDIO and " +
             "$TOPIC_ARRAY_AUDIO_STAMPED, channel $monoChannel as " +
             "$MONO_FORMAT on $TOPIC_AUDIO and $TOPIC_AUDIO_STAMPED, chunks of $CHUNK_FRAMES frames, " +
-            "from the helper $HELPER_PACKAGE, protocol ${MicProtocol.BRIDGE}")
+            "from the helper $HELPER_PACKAGE, protocol ${MicProtocol.BRIDGE}; echo canceller " + when {
+                !aec -> "off"
+                mAecUnavailable != null -> "unavailable: $mAecUnavailable"
+                else -> "on: ${AecFramer.OUTPUT_FORMAT} on $TOPIC_CLEAN_AUDIO and $TOPIC_CLEAN_AUDIO_STAMPED"
+            })
+    }
+
+    /**
+     * Loads and creates the canceller and its publishers. On failure the clean topics are not
+     * created and the raw ones carry on.
+     */
+    private fun startCanceller() {
+        val canceller = try {
+            EchoCanceller.load()?.let { throw IllegalStateException(it) }
+            EchoCanceller.create(MicArrayDecoder.SAMPLE_RATE, AecFramer.CAPTURE_CHANNELS.size)
+        } catch (t: Throwable) {
+            mAecUnavailable = t.message ?: t.toString()
+            Log.e(TAG, "echo canceller unavailable, publishing the raw array only", t)
+            return
+        }
+        mCleanPublisher = node.node.createPublisher(
+            audio_common_msgs.msg.AudioData::class.java, TOPIC_CLEAN_AUDIO, reliableKeepLast(AUDIO_HISTORY)
+        )
+        mCleanStampedPublisher = node.node.createPublisher(
+            audio_common_msgs.msg.AudioDataStamped::class.java, TOPIC_CLEAN_AUDIO_STAMPED, reliableKeepLast(AUDIO_HISTORY)
+        )
+        mCleanInfoPublisher = node.node.createPublisher(audio_common_msgs.msg.AudioInfo::class.java, TOPIC_CLEAN_INFO, infoQos())
+        mFramer = AecFramer(canceller, CHUNK_FRAMES, canceller.blockFrames, canceller.delayFrames)
+        mCanceller = canceller
     }
 
     fun stop() {
@@ -192,6 +270,16 @@ class MicStream(
             Log.w(TAG, "stopping the microphone timed out or failed", e)
         }
         mExecutor.shutdownNow()
+        mFramer = null
+        mCanceller?.let { c ->
+            mCanceller = null
+            try {
+                mAecExecutor.execute { c.close() }
+            } catch (e: RejectedExecutionException) {
+                // Queue full: the native state leaks, once, at a stop.
+            }
+        }
+        mAecExecutor.shutdown()
     }
 
     /** Package broadcasts are system broadcasts: no export flag needed. Optional: the retry covers it. */
@@ -364,6 +452,7 @@ class MicStream(
         mDecoder.reset()
         mArrayChunker.reset()
         mMonoChunker.reset()
+        mAecGap = true
     }
 
     // ---- Listener (binder) thread. ----
@@ -387,7 +476,13 @@ class MicStream(
             for (c in mArrayChunker.push(frames, frames.size, arrivalUs)) {
                 mArrayPublisher.publish(audio_common_msgs.msg.AudioData().setData(c.data))
                 // Unsynced drops are counted once, for the mono chunks below.
-                if (TimeSync.isReady()) mArrayStampedPublisher.publish(stamped(c))
+                var stampNs = NO_STAMP
+                if (TimeSync.isReady()) {
+                    val msg = stamped(c)
+                    mArrayStampedPublisher.publish(msg)
+                    stampNs = msg.header.stamp.sec * NS_PER_S + msg.header.stamp.nanosec
+                }
+                if (mFramer != null) offerToCanceller(c.data, stampNs)
             }
             val mono = MicArrayDecoder.channel(frames, monoChannel)
             for (c in mMonoChunker.push(mono, mono.size, arrivalUs)) {
@@ -402,6 +497,51 @@ class MicStream(
             }
         }
     }
+
+    /**
+     * mLock held. Queues an array chunk for the canceller, with the Jetson stamp of its array
+     * message ([NO_STAMP] before the clock syncs). After a gap or a dropped chunk, the next chunk
+     * tells the canceller's framing to start afresh.
+     */
+    private fun offerToCanceller(data: ByteArray, stampNs: Long) {
+        val resetFirst = mAecGap
+        try {
+            mAecExecutor.execute { guard { cancel(data, stampNs, resetFirst) } }
+            mAecGap = false
+        } catch (e: RejectedExecutionException) {
+            if (!mRunning) return
+            val n = mAecDropped.incrementAndGet()
+            if (n == 1L || n % 100 == 0L) Log.w(TAG, "echo canceller behind by $AEC_QUEUE chunks; $n chunks dropped so far")
+            mAecGap = true
+        }
+    }
+
+    // ---- The canceller's thread (mic-aec). ----
+
+    private fun cancel(data: ByteArray, stampNs: Long, resetFirst: Boolean) {
+        val framer = mFramer ?: return
+        val canceller = mCanceller ?: return
+        if (resetFirst) framer.reset()
+        val t0 = processingClockNs()
+        val out = framer.push(data, stampNs)
+        mAecMeter.add(processingClockNs() - t0)
+        mAecErrors = canceller.errors
+        val n = mAecChunks.get()
+        if (n % AEC_STATS_EVERY == 0L) mAecStats = canceller.stats()
+        if (out == null) return
+        mAecChunks.incrementAndGet()
+        mCleanPublisher.publish(audio_common_msgs.msg.AudioData().setData(out.data))
+        if (out.tag != NO_STAMP) {
+            mCleanStampedPublisher.publish(audio_common_msgs.msg.AudioDataStamped().also { msg ->
+                msg.header.frameId = FRAME_ID
+                msg.header.stamp.sec = (out.tag / NS_PER_S).toInt()
+                msg.header.stamp.nanosec = (out.tag % NS_PER_S).toInt()
+                msg.audio.data = out.data
+            })
+        }
+    }
+
+    private fun processingClockNs(): Long = if (mUseThreadCpu) Debug.threadCpuTimeNanos() else System.nanoTime()
 
     /** [c] in frame [FRAME_ID], stamped with its first sample's capture time on the Jetson's clock. */
     private fun stamped(c: Rechunker.Chunk) = audio_common_msgs.msg.AudioDataStamped().also { msg ->
@@ -423,11 +563,14 @@ class MicStream(
     private fun publishInfo() {
         mArrayInfoPublisher.publish(info(MicArrayDecoder.FORMAT))
         mInfoPublisher.publish(info(MONO_FORMAT))
+        if (mFramer != null) mCleanInfoPublisher.publish(info(AecFramer.OUTPUT_FORMAT))
     }
 
     private fun logWindow() {
         val w = mMeter.take(System.nanoTime())
         mLastWindow = w
+        val a = mAecMeter.take(System.nanoTime())
+        mLastAecWindow = a
         mHelperStatus = try {
             mMic?.status()
         } catch (e: Exception) {
@@ -439,6 +582,15 @@ class MicStream(
             w.spanNs / 1e9, w.callbacks, w.bytes, w.minSize, w.maxSize, w.bytesPerSecond,
             MicArrayDecoder.RAW_BYTES_PER_SECOND, mHelper.label, mHelperStatus ?: "-", mChunks.get(),
             mResyncs, mSkippedWords, mLostBuffers.get(), mDroppedChunks.get()))
+        if (mFramer != null) {
+            val st = mAecStats
+            Log.i(TAG, String.format(Locale.ROOT,
+                "echo canceller %.1f s: %d chunks, %.2f ms mean, %.2f ms max per chunk (%s), %.1f %% of a core; " +
+                    "ERL %.1f dB, ERLE %.1f dB, delay %.0f ms; totals: %d clean chunks, %d errors, %d dropped chunks",
+                a.spanNs / 1e9, a.chunks, a.meanMs, a.maxMs, if (mUseThreadCpu) "thread CPU" else "wall time",
+                a.percentOfCore, st?.erlDb ?: Double.NaN, st?.erleDb ?: Double.NaN, st?.delayMs ?: Double.NaN,
+                mAecChunks.get(), mAecErrors, mAecDropped.get()))
+        }
     }
 
     private inline fun guard(block: () -> Unit) {
@@ -467,8 +619,25 @@ class MicStream(
                     lostBuffers = mLostWindow.update(now, mLostBuffers.get()),
                     droppedChunks = mDroppedWindow.update(now, mDroppedChunks.get()),
                     monoChannel = monoChannel,
+                    aec = aecHealth(now),
                 )
             )
+        )
+    }
+
+    private fun aecHealth(now: Long): AudioStatus.AecHealth? {
+        if (!aec) return null
+        mAecUnavailable?.let { return AudioStatus.AecHealth(unavailable = it, window = null, chunks = 0, errors = 0, droppedChunks = 0) }
+        val st = mAecStats
+        return AudioStatus.AecHealth(
+            unavailable = null,
+            window = mLastAecWindow,
+            chunks = mAecChunks.get(),
+            errors = mAecErrorWindow.update(now, mAecErrors),
+            droppedChunks = mAecDroppedWindow.update(now, mAecDropped.get()),
+            erlDb = st?.erlDb ?: Double.NaN,
+            erleDb = st?.erleDb ?: Double.NaN,
+            delayMs = st?.delayMs ?: Double.NaN,
         )
     }
 
@@ -476,7 +645,14 @@ class MicStream(
     fun statsLine(): String =
         "audio mic helper=${mHelper.label} bytes=${mMeter.totalBytes()} mono_chunks=${mChunks.get()} " +
             "resyncs=$mResyncs skipped_words=$mSkippedWords lost_buffers=${mLostBuffers.get()} " +
-            "dropped_chunks=${mDroppedChunks.get()}${mError?.let { " error=$it" } ?: ""}"
+            "dropped_chunks=${mDroppedChunks.get()} aec=${aecLabel()} aec_chunks=${mAecChunks.get()} " +
+            "aec_errors=$mAecErrors aec_dropped_chunks=${mAecDropped.get()}${mError?.let { " error=$it" } ?: ""}"
+
+    private fun aecLabel() = when {
+        !aec -> "off"
+        mAecUnavailable != null -> "unavailable"
+        else -> "on"
+    }
 
     companion object {
         private const val TAG = "Audio"
@@ -488,6 +664,9 @@ class MicStream(
         const val TOPIC_AUDIO = "/loomo/mic/audio"
         const val TOPIC_AUDIO_STAMPED = "/loomo/mic/audio_stamped"
         const val TOPIC_INFO = "/loomo/mic/audio_info"
+        const val TOPIC_CLEAN_AUDIO = "/loomo/mic/clean/audio"
+        const val TOPIC_CLEAN_AUDIO_STAMPED = "/loomo/mic/clean/audio_stamped"
+        const val TOPIC_CLEAN_INFO = "/loomo/mic/clean/audio_info"
         const val FRAME_ID = "loomo_mic"
         val MONO_FORMAT = PcmFormat(MicArrayDecoder.SAMPLE_RATE, 1)
         /** 512 frames per chunk: 32 ms at 16 kHz. */
@@ -499,6 +678,12 @@ class MicStream(
         private const val STOP_WAIT_MS = 1000L
         private const val NS_PER_S = 1_000_000_000L
         const val AUDIO_HISTORY = 50
+        /** Chunks waiting for the canceller before new ones are dropped: 32 x 32 ms, about 1 s. */
+        const val AEC_QUEUE = 32
+        /** AEC3's statistics are read every this many chunks (about 1 s). */
+        private const val AEC_STATS_EVERY = 31L
+        /** The canceller's tag for a chunk without a Jetson stamp (before the clock syncs). */
+        private const val NO_STAMP = -1L
         const val INFO_HISTORY = 1
     }
 }

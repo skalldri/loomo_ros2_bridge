@@ -68,6 +68,8 @@ import java.util.Properties
  *    mic-array helper app (default true); see audio.MicStream.
  *  - `audio.mic.mono_channel`: the array channel published as mono on /loomo/mic/audio (default
  *    3, the centre microphone by the clap delays measured 2026-12-17; 0..5).
+ *  - `audio.mic.aec`: also publish the five microphones with the speaker's echo removed, on
+ *    /loomo/mic/clean/ (default true); see audio.EchoCanceller.
  */
 class BridgeConfig private constructor(private val values: Map<String, String>, private val sources: String) {
 
@@ -99,6 +101,7 @@ class BridgeConfig private constructor(private val values: Map<String, String>, 
     val audioTts = bool("audio.tts.enabled", true)
     val audioMic = bool("audio.mic.enabled", true)
     val micMonoChannel = int("audio.mic.mono_channel", 3, min = 0, max = 5)
+    val micAec = bool("audio.mic.aec", true)
 
     private fun stream(name: String, raw: Boolean, h264: Boolean) = Stream(
         name,
@@ -168,7 +171,7 @@ class BridgeConfig private constructor(private val values: Map<String, String>, 
         Log.i(TAG, "$tiltOffset")
         Log.i(TAG, "audio.speaker.enabled=$audioSpeaker audio.speaker.silence_threshold=$speakerSilenceThreshold " +
             "audio.speaker.volume=${speakerVolume ?: "(system)"} audio.tts.enabled=$audioTts audio.mic.enabled=$audioMic " +
-            "audio.mic.mono_channel=$micMonoChannel")
+            "audio.mic.mono_channel=$micMonoChannel audio.mic.aec=$micAec")
         for (k in values.keys.sorted()) {
             if (k !in KNOWN_KEYS) Log.w(TAG, "unknown key \"$k\" ignored")
         }
@@ -185,7 +188,7 @@ class BridgeConfig private constructor(private val values: Map<String, String>, 
             "clock.sync", "clock.server", "odom.twist", "odom.twist_window_s", "tf.odom", "head.imu",
             "tilt.roll_offset_deg", "tilt.pitch_offset_deg",
             "audio.speaker.enabled", "audio.speaker.silence_threshold", "audio.speaker.volume", "audio.tts.enabled", "audio.mic.enabled",
-            "audio.mic.mono_channel"
+            "audio.mic.mono_channel", "audio.mic.aec"
         )
 
         fun load(context: Context, intent: Intent?): BridgeConfig {
