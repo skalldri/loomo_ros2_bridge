@@ -123,6 +123,15 @@
       </qos>
     </data_writer>
 
+    <data_writer profile_name="/loomo/mic/array/audio_stamped">
+      <qos>
+        <publishMode>
+          <kind>ASYNCHRONOUS</kind>
+          <flow_controller_name>audio</flow_controller_name>
+        </publishMode>
+      </qos>
+    </data_writer>
+
     <data_writer profile_name="/loomo/mic/array/audio_info">
       <qos>
         <publishMode>

@@ -311,6 +311,7 @@ The old `/loomo/bark` topic is gone.
 | `/loomo/speaker/say` | `std_msgs/String` | to the app | Said with Segway's TTS (`Speaker.speak`); an empty string stops the speech |
 | `/loomo/speaker/volume` | `std_msgs/Float32` | to the app | The speaker volume, 0.0 to 1.0 of Android's music stream; values outside are clamped, NaN is ignored |
 | `/loomo/mic/array/audio` | `audio_common_msgs/AudioData` | from the app | The raw microphone array: 6 channels, interleaved S16LE in the array's channel order 0..5, 16 kHz, 512 frames per chunk (32 ms, 6 KB) |
+| `/loomo/mic/array/audio_stamped` | `audio_common_msgs/AudioDataStamped` | from the app | The same chunks, `frame_id` `loomo_mic`, stamped with the capture time of the first sample on the Jetson's clock; the same stamp as the mono chunk with the same samples |
 | `/loomo/mic/array/audio_info` | `audio_common_msgs/AudioInfo` | from the app | `wave`, `S16LE`, 6 channels, 16000 Hz, bitrate 1536000; every 5 s and transient local (depth 1) as `audio_capture` does |
 | `/loomo/mic/audio` | `audio_common_msgs/AudioData` | from the app | One channel of the array (`audio.mic.mono_channel`, default 3) as mono S16LE, 512 samples per chunk (32 ms at 16 kHz) |
 | `/loomo/mic/audio_stamped` | `audio_common_msgs/AudioDataStamped` | from the app | The same chunks, `frame_id` `loomo_mic`, stamped with the capture time of the first sample on the Jetson's clock |
