@@ -63,6 +63,32 @@ class RechunkerTest {
         assertEquals(0, r.pendingBytes)
     }
 
+    @Test
+    fun arrayAndMonoChunksOfTheSameFramesHaveTheSameStamps() {
+        // As MicStream: the 6-channel frames and one channel of them, 512 frames per chunk.
+        val arrayFmt = PcmFormat(16000, 6)
+        val array = Rechunker(arrayFmt, 512 * arrayFmt.frameBytes)
+        val mono = Rechunker(fmt, 512 * fmt.frameBytes)
+        // Buffers of 200 frames, one every 12.5 ms.
+        val arrayStamps = mutableListOf<Long>()
+        val monoStamps = mutableListOf<Long>()
+        for (i in 1..20) {
+            val arrivalUs = 5_000_000L + i * 12_500L
+            for (c in array.push(ByteArray(200 * arrayFmt.frameBytes), 200 * arrayFmt.frameBytes, arrivalUs)) {
+                assertEquals(512 * 12, c.data.size)
+                arrayStamps.add(c.firstSampleUs)
+            }
+            for (c in mono.push(ByteArray(200 * fmt.frameBytes), 200 * fmt.frameBytes, arrivalUs)) {
+                monoStamps.add(c.firstSampleUs)
+            }
+        }
+        assertEquals(7, arrayStamps.size)
+        assertEquals(monoStamps, arrayStamps)
+        // 32 ms apart, the first one at the start of the first buffer.
+        assertEquals(5_000_000L, arrayStamps[0])
+        for (k in 1 until arrayStamps.size) assertEquals(32_000L, arrayStamps[k] - arrayStamps[k - 1])
+    }
+
     @Test(expected = IllegalArgumentException::class)
     fun chunkMustBeWholeFrames() {
         Rechunker(PcmFormat(16000, 2), 1022)
