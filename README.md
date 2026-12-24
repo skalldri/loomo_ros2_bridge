@@ -331,6 +331,10 @@ Playback starts once 100 ms are held from the first non-silent chunk on (or that
 after the written audio ran out with nothing new. Nothing assumes a chunk size. An underrun is a chunk arriving after the audio written so far
 should have finished (more than 20 ms late); the end of a sound is not one.
 
+Android's first playback after the Loomo boots stalls for over a second, longer than the queue holds
+(measured 2026-12-23: 1.1 s of a 1.55 s sentence lost). So when the app starts, it plays digital
+silence until the output runs (`speaker warm-up` in logcat, with the time it took).
+
 **Volume.** `/loomo/speaker/volume` sets Android's stream volume (`AudioManager.setStreamVolume`,
 no UI flag) to the fraction of `getStreamMaxVolume`, rounded half up (15 steps on stock Android
 5.1, so 0.5 is 8 of 15). It sets `STREAM_MUSIC`, which the speaker's `AudioTrack` plays on. Segway's
