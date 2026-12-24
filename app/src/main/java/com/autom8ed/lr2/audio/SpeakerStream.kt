@@ -30,6 +30,10 @@ import java.util.concurrent.atomic.AtomicLong
  *    track is paused and flushed.
  * Nothing assumes a chunk size (audio_capture's are ~10 ms). See [PlaybackGate].
  *
+ * Android's first playback after a boot stalls for over a second, longer than the queue holds, so
+ * the first sound would be lost. The writer therefore starts with a [WarmUp]: digital silence,
+ * until the output runs.
+ *
  * The volume is set on [SpeakerVolume.TOPIC] (see [SpeakerVolume]) and reported in this status.
  *
  * Both topics are inputs of the app: they make the robot emit sound, and only the user or a node
@@ -140,6 +144,9 @@ class SpeakerStream(node: RosNode, silenceThreshold: Int = 0, private val mVolum
         val held = ArrayList<ByteArray>()
         var heldBytes = 0
         try {
+            val first = mStream
+            current = first
+            track = createTrack(first.format)?.also { warmUp(it, first.format) }
             while (mRunning) {
                 val s = mStream
                 if (s !== current) {
@@ -197,6 +204,26 @@ class SpeakerStream(node: RosNode, silenceThreshold: Int = 0, private val mVolum
             mTrackError = t.toString()
         } finally {
             track?.let { releaseTrack(it) }
+        }
+    }
+
+    /** Writer thread, before the first sound: takes the output's slow first start on silence. */
+    private fun warmUp(t: AudioTrack, format: PcmFormat) {
+        val start = System.nanoTime()
+        t.play()
+        val result = WarmUp.run(
+            chunk = ByteArray(format.bytesFor(WARM_UP_CHUNK_MS)),
+            maxChunks = WARM_UP_MAX_MS / WARM_UP_CHUNK_MS,
+            write = { if (mRunning) t.write(it, 0, it.size) else 0 },
+            framesPlayed = { t.playbackHeadPosition },
+        )
+        t.pause()
+        t.flush()
+        val ms = (System.nanoTime() - start) / 1_000_000
+        if (result.started) {
+            Log.i(TAG, "speaker warm-up: the output started after $ms ms (${result.chunks * WARM_UP_CHUNK_MS} ms of silence written)")
+        } else if (mRunning) {
+            Log.w(TAG, "speaker warm-up: the output had not started after $ms ms; the first sound may be cut off")
         }
     }
 
@@ -328,6 +355,9 @@ class SpeakerStream(node: RosNode, silenceThreshold: Int = 0, private val mVolum
         /** The AudioTrack's own buffer, at least the platform minimum. */
         const val TRACK_BUFFER_MS = 100
         const val MAX_CHANNELS = 2
+        /** The warm-up writes silence in chunks this long, and at most [WARM_UP_MAX_MS] of it. */
+        const val WARM_UP_CHUNK_MS = 20
+        const val WARM_UP_MAX_MS = 1000
         /**
          * Chunks DDS keeps: 50 is 0.5 s of audio_capture's ~10 ms chunks (more for larger ones),
          * as much as the queue holds, so a burst is not lost before it reaches the queue.
