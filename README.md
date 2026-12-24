@@ -24,6 +24,12 @@ The build process is a bit janky still. But the basic workflow is:
 
 Now you should be able to just build the project using Android Studio. A copy of the `rclandroid.aar` file is included so you can skip this step, but it will likely only work on x86_64 Android targets.
 
+The app also builds a native library, `libloomo_aec.so` (the echo canceller, see Audio), with the
+NDK (`27.1.12297006`, `ndkVersion` in `app/build.gradle.kts`) and the SDK's CMake 3.22.1. Its
+CMake build downloads webrtc-audio-processing 2.1 (checked by SHA-256) and builds it with meson,
+so it needs network access the first time and `meson` and `ninja` on `PATH`
+(`pip install meson ninja`). Only x86_64 is built.
+
 ## Loomo
 The [Segway Ninebot Loomo](https://www.segway.com/loomo/) is a personal robot / personal transporter produced by Segway Ninebot.
 
@@ -298,7 +304,8 @@ the sensor topics, they are published even when the sync is down. Nothing here c
 ### Audio
 
 The app plays audio from ROS on the Loomo's speaker, says text with Segway's text to speech, and
-publishes the raw microphone array (all the time) and one of its microphones as mono. Topic names and types follow ros-drivers
+publishes the raw microphone array (all the time), one of its microphones as mono, and the five
+microphones with the speaker's echo removed. Topic names and types follow ros-drivers
 [audio_common](https://github.com/ros-drivers/audio_common) (`audio_common_msgs`), so the stock
 `audio_capture` and `audio_play` nodes only need the namespace (`/loomo/speaker`, `/loomo/mic`).
 The code is in `app/src/main/java/com/autom8ed/lr2/audio/`; the logic is unit-tested on the JVM.
@@ -316,6 +323,9 @@ The old `/loomo/bark` topic is gone.
 | `/loomo/mic/audio` | `audio_common_msgs/AudioData` | from the app | One channel of the array (`audio.mic.mono_channel`, default 3) as mono S16LE, 512 samples per chunk (32 ms at 16 kHz) |
 | `/loomo/mic/audio_stamped` | `audio_common_msgs/AudioDataStamped` | from the app | The same chunks, `frame_id` `loomo_mic`, stamped with the capture time of the first sample on the Jetson's clock |
 | `/loomo/mic/audio_info` | `audio_common_msgs/AudioInfo` | from the app | `wave`, `S16LE`, 1 channel, 16000 Hz; every 5 s and transient local (depth 1) |
+| `/loomo/mic/clean/audio` | `audio_common_msgs/AudioData` | from the app | The five microphones after echo cancellation (`audio.mic.aec`, default on): 5 channels, interleaved S16LE in the order array ch0, ch1, ch2, ch3, ch4 (channel 5, the speaker reference, is dropped), 16 kHz, 512 frames per chunk (32 ms, 5 KB) |
+| `/loomo/mic/clean/audio_stamped` | `audio_common_msgs/AudioDataStamped` | from the app | The same chunks, `frame_id` `loomo_mic`; each holds the same instants as an array chunk and carries that chunk's stamp, unchanged |
+| `/loomo/mic/clean/audio_info` | `audio_common_msgs/AudioInfo` | from the app | `wave`, `S16LE`, 5 channels, 16000 Hz, bitrate 1280000; every 5 s and transient local (depth 1) |
 
 The `/loomo/speaker/*` topics make the robot emit sound: they are inputs, like the head and wheel
 commands. All audio topics are RELIABLE, keep-last 50 for the audio, keep-last 1 for the volume.
@@ -387,6 +397,34 @@ the Loomo's wall clock, subtracts the duration of the audio after each chunk's f
 converts it with the clock sync (see Time stamps). A gap in the helper's buffer sequence drops
 the partial chunks, so a chunk never spans a gap.
 
+**Echo cancellation.** The robot hears its own speaker. Array channel 5 carries the speaker's
+signal (it leads the microphones' echo by about 1 ms), so the app removes the echo on the robot
+with WebRTC's acoustic echo canceller AEC3, from
+[webrtc-audio-processing](https://gitlab.freedesktop.org/pulseaudio/webrtc-audio-processing) 2.1
+(BSD-3-Clause, the PulseAudio project's standalone build of WebRTC's audio processing). Channel 5
+is the render (far end), channels 0 to 4 the capture (near end), processed together
+(multi-channel capture) in 10 ms frames at 16 kHz. The high-pass filter is on; noise suppression
+and gain control are off, so the level stays the microphones'. The stream delay is set to 0 ms;
+AEC3 estimates the echo path itself. The native side is `app/src/main/cpp` (a JNI wrapper,
+`EchoCanceller`); `AecFramer` cuts the 512-frame chunks into 160-frame frames and back.
+
+AEC3's output lags its input by 128 frames (8 ms, its internal framing; measured 2026-12-19 by
+cross-correlating input and output on a host build of the same wrapper and library). The app drops those frames once, so each clean chunk holds exactly the
+samples of one array chunk and carries its stamp. The clean chunk is published when the next
+array chunk has arrived: a fixed delay of one chunk (32 ms). Measured on the robot (2026-12-19,
+a benchmark of the same library with 5 capture channels and 1 render channel at 16 kHz in 10 ms
+frames): 6.5 % of one core. The canceller runs on its own thread (`mic-aec`, audio priority),
+never on the binder thread; it holds up to 32 chunks (1 s), and drops new chunks beyond that
+(counted, and the framing starts afresh). If the library does not load or the canceller refuses
+the format, the clean topics are not created and the raw ones carry on (`loomo: Microphone` WARN,
+`Echo canceller unavailable (...)`).
+
+The library is built for the Loomo's Atom x7-Z8750, which has SSE4.2 but no AVX: with
+`-march=x86-64 -msse4.2 -mpopcnt -mno-avx -mno-avx2`, and with its AVX2 run-time dispatch patched
+out (`webrtc-apm/drop-avx2-dispatch.cmake`; the `*_avx2.cc` files are still compiled but never
+called). `objdump -d` of the library shows `ymm` registers only in functions named `*AVX2`/`*Avx2`,
+and no VEX-encoded instruction anywhere else.
+
 **The helper's install.** Only an APK signed with the platform key installs as the system user.
 The Loomo's firmware is signed with AOSP's public platform test key (certificate SHA-256
 `c8a2e9bccf597c2fb6dc66bee293fc13f2fc47ec77bc6b2b0d52c11f51192ab8`). No key is in this
@@ -411,7 +449,7 @@ threshold, for example `Underruns 3 in 10 s (WARN above 0)`:
 | Status | Levels |
 |---|---|
 | `loomo: Speaker` | ERROR for a refused format or an `AudioTrack` failure; WARN for underruns or dropped chunks in the last 10 s, or when the volume could not be set. Values: format, queue, counts, the volume (`volume` 0..1, `volume_index` of `volume_max`, `volume_stream`) |
-| `loomo: Microphone` | ERROR when the mic-array helper is not installed, speaks another protocol (`Mic helper protocol 2, the bridge needs 1`), is not bound or refuses to register the app; WARN when the raw stream arrives below 90 % of 384 KB/s (judged over at least 2 s), or for resyncs, lost helper buffers or dropped partial chunks in the last 10 s. Values: helper state and its own report, `helper_installed`, `helper_protocol`, `bridge_protocol`, `helper_version_name`, rates, counts |
+| `loomo: Microphone` | ERROR when the mic-array helper is not installed, speaks another protocol (`Mic helper protocol 2, the bridge needs 1`), is not bound or refuses to register the app; WARN when the raw stream arrives below 90 % of 384 KB/s (judged over at least 2 s), or for resyncs, lost helper buffers or dropped partial chunks in the last 10 s; WARN when the echo canceller is unavailable, refuses frames, drops chunks in the last 10 s, or takes more than 50 % of a core. Values: helper state and its own report, `helper_installed`, `helper_protocol`, `bridge_protocol`, `helper_version_name`, rates, counts; the echo canceller's `aec` (`on`, `off`, `unavailable` with `aec_error`), `aec_ms_per_chunk_mean`, `aec_ms_per_chunk_max` and `aec_percent_of_core` (thread CPU time over the last 10 s), `aec_chunks`, `aec_errors_10s`, `aec_dropped_chunks_10s`, and AEC3's own estimates `aec_erl_db`, `aec_erle_db` and `aec_delay_ms` once it has them |
 | `loomo: Text to speech` | ERROR when the speech service is unbound; WARN for errors in the last 10 s |
 
 `StreamStats` adds an `audio speaker ...` and an `audio mic ...` line with the cumulative counts.
@@ -455,6 +493,7 @@ again after such an install, and check the `BridgeConfig` lines in logcat.
 | `audio.tts.enabled` | `true` | say `/loomo/speaker/say` with Segway's TTS |
 | `audio.mic.enabled` | `true` | publish the microphone array and its mono channel (needs the mic-array helper, see Audio) |
 | `audio.mic.mono_channel` | `3` | the array channel published on `/loomo/mic/audio`, 0 to 5 |
+| `audio.mic.aec` | `true` | also publish the five microphones with the speaker's echo removed, on `/loomo/mic/clean/*` |
 
 ## Preservation
 The Loomo was discontinued at some point between 2019 and 2024. For now, the SDK documentation is still available [here](https://developer.segwayrobotics.com/developer/documents/segway-robots-sdk.html), and the SDK libraries can still be downloaded from the online Maven repositories.
