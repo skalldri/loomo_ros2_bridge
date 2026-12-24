@@ -7,10 +7,10 @@ name: APK
 
 on:
   push:
-    branches: [main]
+    branches: [jazzy]
     tags: ['v*']
   pull_request:
-    branches: [main]
+    branches: [jazzy]
   workflow_dispatch:
     inputs:
       aar_release:

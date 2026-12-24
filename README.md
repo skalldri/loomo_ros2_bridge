@@ -11,18 +11,52 @@ Getting ROS2 on Loomo is a bit of a challenge. Loomo runs x86_64 Android 5.1, wh
 
 ROS2 packages are another story. The [ROS2 Java / Android](https://github.com/ros2-java/ros2_java) project targets Java 1.8, while Android 5.1 only supports Java 1.6. I have a [fork](https://github.com/skalldri/ros2_java) that runs on Android 5.1.
 
+## ROS 2 version and branches
+
+The app is built for **ROS 2 Jazzy**. Development happens on the `jazzy` branch, named like the
+matching branches of [ros2_java](https://github.com/skalldri/ros2_java/tree/jazzy) and
+[ament_java](https://github.com/skalldri/ament_java/tree/jazzy). Open pull requests against `jazzy`.
+
+The ROS 2 libraries come in one file, the `rclandroid` AAR, cross-built from source for the Loomo
+(x86_64, Android API 22). Its RMW is `rmw_fastrtps`. Nothing from a ROS installation on the build
+machine goes into the app, so building it needs no ROS.
+
 ## Build Process
-> TODO: these instructions are a work-in-progress. 
 
-The build process is a bit janky still. But the basic workflow is:
-- Install ROS2 Humble. Tested on Ubuntu 22.04, Windows Subsystem for Linux
-- Install the Android SDK 22 and latest Android NDK
-- Clone my [fork of the ament_gradle plugin](https://github.com/skalldri/ament_gradle_plugin), which is required to build my fork of the `rclandroid` project
-- Setup [my fork of the ROS2 Java project](https://github.com/skalldri/ros2_java) using the `ros2_java_android.repos` file
-- `colcon build` the workspace
-- Find the `rclandroid.aar` file that gets produced by the build and copy it into `deps/rclandroid.aar`
+### The app
 
-Now you should be able to just build the project using Android Studio. A copy of the `rclandroid.aar` file is included so you can skip this step, but it will likely only work on x86_64 Android targets.
+You need Git LFS (`deps/` holds the Segway SDK and a prebuilt AAR), JDK 17, and the Android SDK with
+`platforms;android-34` and `build-tools;34.0.0`.
+
+```bash
+git lfs install
+git clone -b jazzy https://github.com/skalldri/loomo_ros2_bridge.git
+cd loomo_ros2_bridge
+export ANDROID_HOME=/path/to/android-sdk
+./gradlew assembleDebug        # app/build/outputs/apk/debug/app-debug.apk
+./gradlew testDebugUnitTest    # the unit tests, on the JVM
+```
+
+Android Studio builds the same project. CI (`.github/workflows/apk.yml`) builds with the AAR from the
+latest [ros2_java release](https://github.com/skalldri/ros2_java/releases) rather than the one in
+`deps/`.
+
+### The ROS 2 libraries (optional)
+
+You only need this to change the bindings or add message packages. In
+[ros2_java](https://github.com/skalldri/ros2_java/tree/jazzy), `ros2_java_android.repos` lists the
+sources, `build.sh` builds them (its header lists the tools it needs), and
+`.github/workflows/android.yml` shows the whole setup on Ubuntu 24.04. With those tools installed:
+
+```bash
+mkdir -p ros2_android_ws/src && cd ros2_android_ws
+curl -fsSLO https://raw.githubusercontent.com/skalldri/ros2_java/jazzy/ros2_java_android.repos
+vcs import --input ros2_java_android.repos src
+src/ros2-java/ros2_java/build.sh
+```
+
+Copy the resulting `install/rclandroid/share/rclandroid/android/rclandroid-release.aar` to
+`deps/rclandroid/rclandroid-release.aar`, then build the app.
 
 ## Loomo
 The [Segway Ninebot Loomo](https://www.segway.com/loomo/) is a personal robot / personal transporter produced by Segway Ninebot.
