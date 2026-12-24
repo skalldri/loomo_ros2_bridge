@@ -14,6 +14,8 @@ import geometry_msgs.msg.TransformStamped
 import geometry_msgs.msg.Vector3
 import org.ros2.rcljava.publisher.Publisher
 import org.ros2.rcljava.qos.QoSProfile
+import org.ros2.rcljava.qos.policies.Durability
+import org.ros2.rcljava.qos.policies.Reliability
 import java.util.concurrent.BlockingQueue
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -27,19 +29,30 @@ import kotlin.math.sin
 
 /**
  * Publishes the robot's TF, odometry and joint states, all from one thread ("tf-publisher"):
- *  - per depth frame (30 Hz), queued by [indicateTfNeededAtTime]: the head and camera transforms
- *    and the joint states, looked up at the frame's time;
+ *  - per depth frame (30 Hz), queued by [indicateTfNeededAtTime]: the neck's transform on /tf and
+ *    the joint states, looked up at the frame's time;
  *  - on its own 20 Hz timer, whatever the cameras do: Pose2D (/loomo/odom and, with tf.odom,
- *    loomo_odom -> base_odom) and the base IMU's tilt (base_odom -> base_link and the range
- *    sensors' mounts). These used to be captured per depth frame, so a stalled depth stream
- *    stopped the odometry and the tilt too. With head.imu, the same timer also publishes the
- *    head's attitude in the world and its roll joint (HeadImuPublisher).
+ *    loomo_odom -> base_odom) and the base IMU's tilt (base_odom -> base_link). These used to be
+ *    captured per depth frame, so a stalled depth stream stopped the odometry and the tilt too.
+ *    With head.imu, the same timer also publishes the head's attitude in the world and its roll
+ *    joint (HeadImuPublisher);
+ *  - the fixed mounts on /tf_static (see [StaticTfSet]): the range sensors and the cameras'
+ *    optical frames, which are constants here, and the cameras on the neck, which the SDK reports.
+ *    They used to go on /tf with every capture (6 transforms at 30 Hz, 3 at 20 Hz) although they
+ *    never change: over a 748 s drive with the head panned and tilted, every one of them was
+ *    bit-identical in every message.
  */
 class TfPublisher(ctx: Context, node: RosNode, mSensorInterface: SensorInterface, config: BridgeConfig) {
 
     private var mBindSensorListener: ServiceBinder.BindStateListener;
     private var mSensor: Sensor = Sensor.getInstance()
     private var mTfPublisher: Publisher<tf2_msgs.msg.TFMessage>
+    // tf2's static broadcaster QoS: reliable, keep-last 1, transient local, so a reader that
+    // joins later still gets the one message, which carries every mount (StaticTfSet).
+    private var mStaticTfPublisher: Publisher<tf2_msgs.msg.TFMessage>
+    private val mStaticSet = StaticTfSet()
+    private val mStaticTransforms = LinkedHashMap<String, TransformStamped>()
+    @Volatile private var mStaticPublishes = 0L
     private var mOdometryPublisher: Publisher<nav_msgs.msg.Odometry>
     private var mJointStatePublisher: Publisher<sensor_msgs.msg.JointState>
     private val mNode: RosNode = node
@@ -83,6 +96,13 @@ class TfPublisher(ctx: Context, node: RosNode, mSensorInterface: SensorInterface
         }
         mSensor.bindService(ctx, mBindSensorListener)
         mTfPublisher = mNode.node.createPublisher(tf2_msgs.msg.TFMessage::class.java, "/tf")
+        mStaticTfPublisher = mNode.node.createPublisher(
+            tf2_msgs.msg.TFMessage::class.java,
+            "/tf_static",
+            QoSProfile.keepLast(1)
+                .setReliability(Reliability.RELIABLE)
+                .setDurability(Durability.TRANSIENT_LOCAL)
+        )
         mOdometryPublisher =
             mNode.node.createPublisher(nav_msgs.msg.Odometry::class.java, "/loomo/odom")
         mJointStatePublisher = mNode.node.createPublisher(
@@ -106,6 +126,7 @@ class TfPublisher(ctx: Context, node: RosNode, mSensorInterface: SensorInterface
             " odom_tf=$mPublishOdomTf" +
             " base_ticks=$mBaseTicks skipped=$mBaseTicksSkipped" +
             " joint_state_skips=$mJointStateSkips" +
+            " tf_static mounts=${mStaticSet.size} publishes=$mStaticPublishes changes=${mStaticSet.changes}" +
             " " + (mHeadImu?.statsLine() ?: "head_imu=off")
 
     /** Requests a TF/odometry capture for a frame taken at [timestampUs]. Never blocks. */
@@ -205,7 +226,7 @@ class TfPublisher(ctx: Context, node: RosNode, mSensorInterface: SensorInterface
     private fun getLoomoToOpticalFrameTf(
         tgtFrame: String,
         srcFrame: String,
-        timestamp: Long
+        stamp: builtin_interfaces.msg.Time
     ): TransformStamped {
         val vector3 = Vector3()
 
@@ -232,7 +253,7 @@ class TfPublisher(ctx: Context, node: RosNode, mSensorInterface: SensorInterface
         transformStamped.setChildFrameId(tgtFrame) //TfPublisherConstants.REALSENSE_DEPTH_OPTICAL_FRAME_ID)
         transformStamped.header.setFrameId(srcFrame) // TfPublisherConstants.REALSENSE_DEPTH_FRAME_ID)
 
-        TimeSync.toJetson(transformStamped.header.stamp, timestamp)
+        copyStamp(transformStamped.header.stamp, stamp)
 
         return transformStamped
     }
@@ -323,6 +344,33 @@ class TfPublisher(ctx: Context, node: RosNode, mSensorInterface: SensorInterface
         copyStamp(transformStamped.header.stamp, stamp)
 
         return transformStamped
+    }
+
+    /** Adds [t] to the static set; true if the set changed and needs publishing. */
+    private fun putStatic(t: TransformStamped): Boolean {
+        val tr = t.transform.translation
+        val q = t.transform.rotation
+        val changed = mStaticSet.put(
+            t.header.frameId, t.childFrameId,
+            doubleArrayOf(tr.x, tr.y, tr.z, q.x, q.y, q.z, q.w)
+        )
+        if (changed) {
+            if (mStaticTransforms.containsKey(t.childFrameId)) {
+                Log.w(TAG, "Fixed mount ${t.header.frameId} -> ${t.childFrameId} moved: " +
+                    "t=(${tr.x}, ${tr.y}, ${tr.z}) q=(${q.x}, ${q.y}, ${q.z}, ${q.w}); " +
+                    "republishing /tf_static (${mStaticSet.changes} changes since start)")
+            }
+            mStaticTransforms[t.childFrameId] = t
+        }
+        return changed
+    }
+
+    /** Every fixed mount in one message, as tf2's StaticTransformBroadcaster does. */
+    private fun publishStatic() {
+        val tfMsg = tf2_msgs.msg.TFMessage()
+        tfMsg.transforms = ArrayList(mStaticTransforms.values)
+        mStaticTfPublisher.publish(tfMsg)
+        mStaticPublishes++
     }
 
     private fun copyStamp(dst: builtin_interfaces.msg.Time, src: builtin_interfaces.msg.Time) {
@@ -495,14 +543,16 @@ class TfPublisher(ctx: Context, node: RosNode, mSensorInterface: SensorInterface
         val pose2DData = sensorData[0]
         val baseImuData = sensorData[1]
 
-        val transforms = ArrayList<TransformStamped>(5)
+        val transforms = ArrayList<TransformStamped>(2)
 
-        // Base IMU: platform tilt plus the range sensors' mounts, which are stamped with it.
+        // Base IMU: platform tilt. The first sample also stamps the fixed mounts that are
+        // constants in this app (the range sensors and the cameras' optical frames), which go on
+        // /tf_static once.
         if (mBaseImuGate.isNew(baseImuData.timestamp)) {
             val stamp = jetsonStamp(baseImuData.timestamp, TimeSync.BASE_IMU)
-            transforms.add(getUltrasonicTransform(stamp))
-            transforms.add(getIrLeftTransform(stamp))
-            transforms.add(getIrRightTransform(stamp))
+            if (!mStaticSet.contains(TfPublisherConstants.ULTRASONIC_FRAME_ID)) {
+                publishConstantMounts(stamp)
+            }
             transforms.add(getBaseOdomTransform(baseImuData, stamp))
         }
 
@@ -525,7 +575,22 @@ class TfPublisher(ctx: Context, node: RosNode, mSensorInterface: SensorInterface
         }
     }
 
-    /** The head and camera transforms and the joint states at a depth frame's time [timestampUs]. */
+    /** The range sensors' mounts and the cameras' optical frames, on /tf_static. */
+    private fun publishConstantMounts(stamp: builtin_interfaces.msg.Time) {
+        var changed = putStatic(getUltrasonicTransform(stamp))
+        changed = putStatic(getIrLeftTransform(stamp)) || changed
+        changed = putStatic(getIrRightTransform(stamp)) || changed
+        for ((child, parent) in listOf(
+            TfPublisherConstants.REALSENSE_DEPTH_OPTICAL_FRAME_ID to TfPublisherConstants.REALSENSE_DEPTH_FRAME_ID,
+            TfPublisherConstants.REALSENSE_COLOR_OPTICAL_FRAME_ID to TfPublisherConstants.REALSENSE_COLOR_FRAME_ID,
+            TfPublisherConstants.FISHEYE_OPTICAL_FRAME_ID to TfPublisherConstants.FISHEYE_FRAME_ID,
+        )) {
+            changed = putStatic(getLoomoToOpticalFrameTf(child, parent, stamp)) || changed
+        }
+        if (changed) publishStatic()
+    }
+
+    /** The neck transform and the joint states at a depth frame's time [timestampUs]. */
     private fun publishFrameTf(timestampUs: Long) {
         // Bail out if we haven't bound to the sensor service yet
         if (!mSensor.isBind) {
@@ -609,44 +674,24 @@ class TfPublisher(ctx: Context, node: RosNode, mSensorInterface: SensorInterface
         )
         val results = mSensor.getMassiveTfData(requests)
 
-        // The first four results go on /tf, every depth frame: they are looked up at the frame's
-        // own time, so each capture is a new sample.
+        // The neck (result 0) goes on /tf every depth frame: it is looked up at the frame's own
+        // time, so each capture is a new sample. The cameras' mounts on the neck (results 1-3) are
+        // fixed: they go on /tf_static, and again only if a later lookup moves them (StaticTfSet
+        // counts and logs that).
         var neckTf: TransformStamped? = null
+        var staticChanged = false
         for ((i, r) in results.withIndex()) {
             if (i >= 4) break
-            //val tfData = mSensor.getTfData(req.tgtFrameID, req.srcFrameID, req.timeStamp, 100)
-
-            if (r.err_code == 0) {
-                val t = algoTfDataToTransformStamped(r)
-                if (i == 0) neckTf = t
+            if (r.err_code != 0) continue
+            val t = algoTfDataToTransformStamped(r)
+            if (i == 0) {
+                neckTf = t
                 transforms.add(t)
+            } else {
+                staticChanged = putStatic(t) || staticChanged
             }
         }
-
-        if (transforms.size != 0) {
-            // Add static / fixup transforms
-            transforms.add(
-                getLoomoToOpticalFrameTf(
-                    TfPublisherConstants.REALSENSE_DEPTH_OPTICAL_FRAME_ID,
-                    TfPublisherConstants.REALSENSE_DEPTH_FRAME_ID,
-                    T_NeckYawLink_RealsenseDepth.timeStamp
-                )
-            )
-            transforms.add(
-                getLoomoToOpticalFrameTf(
-                    TfPublisherConstants.REALSENSE_COLOR_OPTICAL_FRAME_ID,
-                    TfPublisherConstants.REALSENSE_COLOR_FRAME_ID,
-                    T_NeckYawLink_RealsenseColor.timeStamp
-                )
-            )
-            transforms.add(
-                getLoomoToOpticalFrameTf(
-                    TfPublisherConstants.FISHEYE_OPTICAL_FRAME_ID,
-                    TfPublisherConstants.FISHEYE_FRAME_ID,
-                    T_NeckYawLink_Fisheye.timeStamp
-                )
-            )
-        }
+        if (staticChanged) publishStatic()
 
         if (transforms.size != 0) {
             // Fire off the completed transform message
