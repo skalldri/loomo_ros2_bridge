@@ -29,6 +29,9 @@ object AudioStatus {
     /** The capture rate is judged only over at least this many seconds of streaming. */
     const val CAPTURE_MIN_SPAN_S = 2.0
 
+    /** Above this share of one core, the echo canceller is WARN (it needs 100 % to keep up). */
+    const val AEC_CPU_WARN_PERCENT = 50.0
+
     data class SpeakerHealth(
         val format: PcmFormat,
         /** False while the default format is used because no audio_info has arrived. */
@@ -113,7 +116,69 @@ object AudioStatus {
         /** Partial chunks dropped at a gap or a re-registration in the last [WINDOW_S] s. */
         val droppedChunks: Long,
         val monoChannel: Int,
+        /** The echo canceller; null when it is off (audio.mic.aec=false). */
+        val aec: AecHealth? = null,
     )
+
+    data class AecHealth(
+        /** Why the canceller is not running (library or canceller failed); null when it runs. */
+        val unavailable: String?,
+        /** Processing time over the last window; null before one. */
+        val window: ProcessingMeter.Window?,
+        /** Chunks published on the clean topics since the start. */
+        val chunks: Long,
+        /** Blocks the canceller refused in the last [WINDOW_S] s (passed through uncleaned). */
+        val errors: Long,
+        /** Chunks dropped because the canceller's queue was full, in the last [WINDOW_S] s. */
+        val droppedChunks: Long,
+        /** AEC3's estimates, NaN when it has none: echo return loss and its enhancement in dB, delay in ms. */
+        val erlDb: Double = Double.NaN,
+        val erleDb: Double = Double.NaN,
+        val delayMs: Double = Double.NaN,
+    )
+
+    private fun aecValues(a: AecHealth?): List<Pair<String, String>> {
+        if (a == null) return listOf("aec" to "off")
+        if (a.unavailable != null) return listOf("aec" to "unavailable", "aec_error" to a.unavailable)
+        val out = arrayListOf(
+            "aec" to "on",
+            "aec_output" to "${AecFramer.OUTPUT_FORMAT}, array channels " + AecFramer.CAPTURE_CHANNELS.joinToString(","),
+            "aec_reference_channel" to AecFramer.RENDER_CHANNEL.toString(),
+            "aec_chunks" to a.chunks.toString(),
+            "aec_errors_${WINDOW_S}s" to a.errors.toString(),
+            "aec_dropped_chunks_${WINDOW_S}s" to a.droppedChunks.toString(),
+        )
+        a.window?.let { w ->
+            out += "aec_ms_per_chunk_mean" to String.format(Locale.ROOT, "%.2f", w.meanMs)
+            out += "aec_ms_per_chunk_max" to String.format(Locale.ROOT, "%.2f", w.maxMs)
+            out += "aec_percent_of_core" to String.format(Locale.ROOT, "%.1f", w.percentOfCore)
+        }
+        if (!a.erlDb.isNaN()) out += "aec_erl_db" to String.format(Locale.ROOT, "%.1f", a.erlDb)
+        if (!a.erleDb.isNaN()) out += "aec_erle_db" to String.format(Locale.ROOT, "%.1f", a.erleDb)
+        if (!a.delayMs.isNaN()) out += "aec_delay_ms" to String.format(Locale.ROOT, "%.0f", a.delayMs)
+        return out
+    }
+
+    /** The echo canceller's problems (WARN), and its part of an OK message. */
+    private fun aecProblems(a: AecHealth?): List<String> {
+        if (a == null) return emptyList()
+        if (a.unavailable != null) return listOf("Echo canceller unavailable (${a.unavailable}), raw array only")
+        val out = ArrayList<String>()
+        if (a.errors > 0) out += "Echo canceller errors ${a.errors} in $WINDOW_S s (WARN above 0)"
+        if (a.droppedChunks > 0) out += "Echo canceller dropped ${a.droppedChunks} chunks in $WINDOW_S s, queue full (WARN above 0)"
+        val w = a.window
+        if (w != null && w.percentOfCore > AEC_CPU_WARN_PERCENT) {
+            out += String.format(Locale.ROOT, "Echo canceller %.1f %% of a core (WARN above %.0f %%)", w.percentOfCore, AEC_CPU_WARN_PERCENT)
+        }
+        return out
+    }
+
+    private fun aecSummary(a: AecHealth?): String {
+        if (a == null) return "echo canceller off"
+        val w = a.window ?: return "echo canceller on"
+        return String.format(Locale.ROOT, "echo canceller %.2f ms per chunk, %.1f %% of a core (WARN above %.0f %%)",
+            w.meanMs, w.percentOfCore, AEC_CPU_WARN_PERCENT)
+    }
 
     fun microphone(h: MicHealth): Status {
         val expected = MicArrayDecoder.RAW_BYTES_PER_SECOND.toDouble()
@@ -136,6 +201,7 @@ object AudioStatus {
             add("resyncs_${WINDOW_S}s" to h.resyncs.toString())
             add("lost_buffers_${WINDOW_S}s" to h.lostBuffers.toString())
             add("dropped_chunks_${WINDOW_S}s" to h.droppedChunks.toString())
+            addAll(aecValues(h.aec))
         }
         when (h.helper) {
             HelperState.NOT_INSTALLED -> return Status(MICROPHONE, ERROR, "Mic helper not installed ($HELPER_PACKAGE)", values)
@@ -155,16 +221,19 @@ object AudioStatus {
             "lost buffers ${h.lostBuffers} in $WINDOW_S s (WARN above 0); " +
             "dropped chunks ${h.droppedChunks} in $WINDOW_S s (WARN above 0)"
         val measured = h.measuredBytesPerSecond
+        val problems = ArrayList<String>()
+        problems += aecProblems(h.aec)
         if (measured == null || h.spanS < CAPTURE_MIN_SPAN_S) {
+            if (problems.isNotEmpty()) return Status(MICROPHONE, WARN, problems.joinToString("; "), values)
             return Status(MICROPHONE, OK, "Bound, capture rate not measured yet ($rateThreshold); $counts", values)
         }
-        val problems = ArrayList<String>()
         if (measured < CAPTURE_WARN_FRACTION * expected) problems += "Capture ${kbps(measured)} ($rateThreshold)"
         if (h.resyncs > 0) problems += "Resyncs ${h.resyncs} in $WINDOW_S s (WARN above 0)"
         if (h.lostBuffers > 0) problems += "Lost buffers ${h.lostBuffers} in $WINDOW_S s (WARN above 0)"
         if (h.droppedChunks > 0) problems += "Dropped chunks ${h.droppedChunks} in $WINDOW_S s (WARN above 0)"
         if (problems.isNotEmpty()) return Status(MICROPHONE, WARN, problems.joinToString("; "), values)
-        return Status(MICROPHONE, OK, "Streaming 6 channels, capture ${kbps(measured)} ($rateThreshold); $counts", values)
+        return Status(MICROPHONE, OK,
+            "Streaming 6 channels, capture ${kbps(measured)} ($rateThreshold); $counts; ${aecSummary(h.aec)}", values)
     }
 
     data class TtsHealth(

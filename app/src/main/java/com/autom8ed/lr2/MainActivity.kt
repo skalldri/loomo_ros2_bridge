@@ -357,7 +357,7 @@ class MainActivity : ComponentActivity() {
         }
         try {
             if (config.audioMic) {
-                MicStream(applicationContext, mNode, config.micMonoChannel).also { m ->
+                MicStream(applicationContext, mNode, config.micMonoChannel, config.micAec).also { m ->
                     mMicStream = m
                     m.start()
                     mDiagnostics.addSource { m.statuses() }

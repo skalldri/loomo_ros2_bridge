@@ -17,7 +17,8 @@
   bandwidth limit caps throughput.
 
   The microphone's topics get a flow controller of their own, "audio", for the same reason: a
-  32 ms chunk (1 KB mono, 6 KB for the 6-channel array at 16 kHz) must not wait behind the queued
+  32 ms chunk (1 KB mono, 6 KB for the 6-channel array, 5 KB for the 5 echo-cancelled
+  microphones at 16 kHz) must not wait behind the queued
   images, or the stream stutters at the receiver. It is separate from small_topics so audio and TF
   don't queue behind each other either. The speaker's topics are subscriptions; flow controllers only order what the app sends.
 
@@ -133,6 +134,33 @@
     </data_writer>
 
     <data_writer profile_name="/loomo/mic/array/audio_info">
+      <qos>
+        <publishMode>
+          <kind>ASYNCHRONOUS</kind>
+          <flow_controller_name>audio</flow_controller_name>
+        </publishMode>
+      </qos>
+    </data_writer>
+
+    <data_writer profile_name="/loomo/mic/clean/audio">
+      <qos>
+        <publishMode>
+          <kind>ASYNCHRONOUS</kind>
+          <flow_controller_name>audio</flow_controller_name>
+        </publishMode>
+      </qos>
+    </data_writer>
+
+    <data_writer profile_name="/loomo/mic/clean/audio_stamped">
+      <qos>
+        <publishMode>
+          <kind>ASYNCHRONOUS</kind>
+          <flow_controller_name>audio</flow_controller_name>
+        </publishMode>
+      </qos>
+    </data_writer>
+
+    <data_writer profile_name="/loomo/mic/clean/audio_info">
       <qos>
         <publishMode>
           <kind>ASYNCHRONOUS</kind>

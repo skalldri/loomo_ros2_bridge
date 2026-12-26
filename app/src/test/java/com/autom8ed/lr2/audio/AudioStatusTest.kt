@@ -85,11 +85,64 @@ class AudioStatusTest {
         assertEquals(
             "Streaming 6 channels, capture 386.0 KB/s (WARN below 90 % of 384.0 KB/s); " +
                 "resyncs 0 in 10 s (WARN above 0); lost buffers 0 in 10 s (WARN above 0); " +
-                "dropped chunks 0 in 10 s (WARN above 0)",
+                "dropped chunks 0 in 10 s (WARN above 0); echo canceller off",
             s.message
         )
         assertTrue(s.values.contains("helper" to "bound"))
+        assertTrue(s.values.contains("aec" to "off"))
         assertTrue(s.values.contains("mono_channel" to "3"))
+    }
+
+    private val aecRunning = AudioStatus.AecHealth(
+        unavailable = null,
+        // 2.08 ms per 32 ms chunk over 10 s: 6.5 % of a core.
+        window = ProcessingMeter.Window(chunks = 312, totalNs = 650_000_000L, maxNs = 4_100_000L, spanNs = 10_000_000_000L),
+        chunks = 1000, errors = 0, droppedChunks = 0, erlDb = 3.25, erleDb = 21.4, delayMs = 4.0,
+    )
+
+    @Test
+    fun micWithTheEchoCancellerReportsItsCpu() {
+        val s = AudioStatus.microphone(micStreaming.copy(aec = aecRunning))
+        assertEquals(LoomoStatus.OK, s.level)
+        assertTrue(s.message, s.message.endsWith("; echo canceller 2.08 ms per chunk, 6.5 % of a core (WARN above 50 %)"))
+        assertTrue(s.values.contains("aec" to "on"))
+        assertTrue(s.values.contains("aec_output" to "16000 Hz x 5 ch S16LE, array channels 0,1,2,3,4"))
+        assertTrue(s.values.contains("aec_reference_channel" to "5"))
+        assertTrue(s.values.contains("aec_ms_per_chunk_mean" to "2.08"))
+        assertTrue(s.values.contains("aec_ms_per_chunk_max" to "4.10"))
+        assertTrue(s.values.contains("aec_percent_of_core" to "6.5"))
+        assertTrue(s.values.contains("aec_erle_db" to "21.4"))
+        assertTrue(s.values.contains("aec_erl_db" to "3.3"))
+        assertTrue(s.values.contains("aec_delay_ms" to "4"))
+    }
+
+    @Test
+    fun micEchoCancellerUnknownStatsAreLeftOut() {
+        val s = AudioStatus.microphone(micStreaming.copy(aec = aecRunning.copy(erlDb = Double.NaN, erleDb = Double.NaN, delayMs = Double.NaN)))
+        assertTrue(s.values.none { it.first in setOf("aec_erl_db", "aec_erle_db", "aec_delay_ms") })
+    }
+
+    @Test
+    fun micEchoCancellerUnavailableWarnsAndKeepsStreaming() {
+        val s = AudioStatus.microphone(
+            micStreaming.copy(aec = AudioStatus.AecHealth("libloomo_aec.so not loaded: UnsatisfiedLinkError", null, 0, 0, 0))
+        )
+        assertEquals(LoomoStatus.WARN, s.level)
+        assertEquals("Echo canceller unavailable (libloomo_aec.so not loaded: UnsatisfiedLinkError), raw array only", s.message)
+        assertTrue(s.values.contains("aec" to "unavailable"))
+    }
+
+    @Test
+    fun micEchoCancellerErrorsDropsAndCpuWarn() {
+        val busy = ProcessingMeter.Window(chunks = 312, totalNs = 6_000_000_000L, maxNs = 30_000_000L, spanNs = 10_000_000_000L)
+        val s = AudioStatus.microphone(micStreaming.copy(aec = aecRunning.copy(window = busy, errors = 2, droppedChunks = 5)))
+        assertEquals(LoomoStatus.WARN, s.level)
+        assertEquals(
+            "Echo canceller errors 2 in 10 s (WARN above 0); " +
+                "Echo canceller dropped 5 chunks in 10 s, queue full (WARN above 0); " +
+                "Echo canceller 60.0 % of a core (WARN above 50 %)",
+            s.message
+        )
     }
 
     @Test

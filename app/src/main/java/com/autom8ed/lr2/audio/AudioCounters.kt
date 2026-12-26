@@ -80,3 +80,52 @@ class CaptureMeter {
         return w
     }
 }
+
+/**
+ * The echo canceller's processing time per chunk, over a window: written by the canceller's
+ * thread, read by the reporter.
+ */
+class ProcessingMeter {
+    class Window(
+        val chunks: Long,
+        /** Summed processing time, ns. */
+        val totalNs: Long,
+        val maxNs: Long,
+        val spanNs: Long,
+    ) {
+        /** Mean processing time per chunk, ms; 0 without chunks. */
+        val meanMs: Double get() = if (chunks > 0) totalNs / 1e6 / chunks else 0.0
+        val maxMs: Double get() = maxNs / 1e6
+
+        /** Processing time as a share of the window, in % of one core. */
+        val percentOfCore: Double get() = if (spanNs > 0) 100.0 * totalNs / spanNs else 0.0
+    }
+
+    private var chunks = 0L
+    private var totalNs = 0L
+    private var maxNs = 0L
+    private var startNs = 0L
+
+    @Synchronized
+    fun reset(nowNs: Long) {
+        chunks = 0
+        totalNs = 0
+        maxNs = 0
+        startNs = nowNs
+    }
+
+    @Synchronized
+    fun add(ns: Long) {
+        chunks++
+        totalNs += ns
+        if (ns > maxNs) maxNs = ns
+    }
+
+    /** The window since the last reset, at [nowNs]; then starts a new one. */
+    @Synchronized
+    fun take(nowNs: Long): Window {
+        val w = Window(chunks, totalNs, maxNs, nowNs - startNs)
+        reset(nowNs)
+        return w
+    }
+}
