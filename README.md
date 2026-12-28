@@ -216,6 +216,7 @@ sample is published once, decided by its raw timestamp (`SampleGate.kt`):
 | `/tf` `base_link -> neck_center_body_yaw_frame`, the camera frames and their optical frames | 30 Hz | depth frame | depth frame |
 | `/tf` `loomo_odom -> base_odom` (only with `tf.odom=true`), `/loomo/odom` | 20 Hz | Pose2D sample | 20 Hz timer |
 | `/tf` `base_odom -> base_link`, ultrasonic and IR mounts | 20 Hz | base IMU sample | 20 Hz timer |
+| `/loomo/tilt/raw` (only with `tilt.log=true`, see Tilt calibration logging) | 20 Hz | base IMU sample | 20 Hz timer |
 | `/loomo/joint_states` (`neck_yaw_joint`, `head_pitch_joint`) | 30 Hz | depth frame | depth frame |
 | `/loomo/head/world_imu`, `/loomo/head/joint_roll` (only with `head.imu=true`; off by default, see Head attitude) | 20 Hz | head sample | 20 Hz timer |
 
@@ -239,7 +240,37 @@ and any sensor added on the ROS side) follows through TF. Nothing else the app p
 `/loomo/joint_states` are relative to `base_link`. `/loomo/head/world_imu` is left alone: it is not a
 head IMU (its pitch is the base's plus the head joint, its roll a near-constant +0.2 degree with no
 base roll in it), so the roll offset must not be subtracted from it. Whether the offset
-changes between power-ups is not known yet: check it with a level after a boot.
+changes between power-ups is not known yet: Tilt calibration logging (below) collects the data to
+find out.
+
+#### Tilt calibration logging
+
+Off by default (`tilt.log=false`). With `tilt.log=true` the app, on the same 20 Hz timer and for
+each new BASE_IMU sample (`TiltCalibrationLogger.kt`):
+
+- publishes `/loomo/tilt/raw` (`geometry_msgs/Vector3Stamped`, frame `base_link`, stamped like
+  `base_odom -> base_link`): `x` the roll and `y` the pitch in radians, corrected for scale and sign
+  but **without** `tilt.roll_offset_deg` / `tilt.pitch_offset_deg`, `z` 0. Record it next to a
+  reference IMU on the Jetson;
+- averages the tilt while the robot balances in place (`TiltSession.kt`). Once the robot has stayed
+  within 3 cm and 0.05 rad of heading of its rest pose for `tilt.log_settle_s`, it averages for
+  `tilt.log_window_s`, then starts the next session at once. Pushing or turning it restarts the
+  settling, so the robot can be turned between sessions without touching the app.
+
+Each session is logged under `TiltCal` and appended as one JSON line to `tilt_sessions.jsonl` in the
+app's external files directory, with the kernel's `boot_id`, so one file collects every boot:
+
+```
+adb logcat -s TiltCal:*
+adb pull /sdcard/Android/data/com.autom8ed.lr2/files/tilt_sessions.jsonl
+python tools/tilt_calibration/analyze_sessions.py tilt_sessions.jsonl --labels labels.csv
+```
+
+`tools/tilt_calibration/PROTOCOL.md` describes the tests (ten boots with a 180-degree turn, a
+30-minute run, a power-on lean test) and `analyze_sessions.py` (standard-library Python) splits the
+session means into between-boot and within-boot spread and says whether one configured offset fits.
+`StreamStats` adds `tilt_log phase=... sessions=... interruptions=... published=...
+write_failures=...`. Nothing here commands the robot or changes what else the app publishes.
 
 Before, every capture republished the latest snapshot: ~33% of the odometry, `loomo_odom ->
 base_odom` and `base_odom -> base_link` messages repeated the previous sample, and some copies
@@ -520,6 +551,9 @@ again after such an install, and check the `BridgeConfig` lines in logcat.
 | `tf.odom` | `false` | publish `loomo_odom -> base_odom` (the Pose2D odometry) on `/tf`. Off by default: an odometry filter on the ROS side fuses `/loomo/odom` and owns `base_odom`'s parent (a frame has only one). Set `true` when nothing else publishes it |
 | `tilt.roll_offset_deg` | `0.0` | the base's roll on a level floor, in degrees, ROS sign (positive right side down); subtracted from the roll in `base_odom -> base_link` so a level base reads 0 (see TF, odometry and joint states). -5 to 5 |
 | `tilt.pitch_offset_deg` | `0.0` | the same for the pitch (positive nose down) |
+| `tilt.log` | `false` | publish `/loomo/tilt/raw` and log tilt-calibration sessions to `tilt_sessions.jsonl` (see Tilt calibration logging) |
+| `tilt.log_settle_s` | `10` | seconds the robot must stay still before a session averages, 1 to 600 |
+| `tilt.log_window_s` | `60` | seconds each session averages, 5 to 3600 |
 | `dds.priority` | `true` | load `assets/fastdds_profiles.xml`: TF, `/loomo/odom`, `/loomo/joint_states` and the two head topics get their own Fast DDS sender thread instead of queueing behind the raw images (#17), and the `/loomo/mic/*` topics another; `false` runs with Fast DDS defaults |
 | `audio.speaker.enabled` | `true` | play `/loomo/speaker/audio` (see Audio) |
 | `audio.speaker.silence_threshold` | `0` | a speaker chunk whose samples are all within this of zero is silence and pauses the speaker like no data; 0 to 32767 |
